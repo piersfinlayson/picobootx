@@ -6,7 +6,7 @@ own changelog, [rust/CHANGELOG.md](rust/CHANGELOG.md).
 picobootx follows [semantic versioning](https://semver.org).  Before 1.0.0 a
 minor version may break the API.
 
-## 0.8.0 - Unreleased
+## 0.8.0 - 2026-11-29
 
 picobootx can serve PICOBOOT over more than one connection at once, for example
 USB and I2C, and no longer depends on tinyusb.

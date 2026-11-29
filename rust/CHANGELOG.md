@@ -11,7 +11,7 @@ A new minor version of `picobootx` comes with new versions of
 
 ## picobootx
 
-### 0.6.0 - Unreleased
+### 0.6.0 - 2026-11-29
 
 One device can serve PICOBOOT over more than one connection at once, for
 example USB and I2C.
@@ -112,7 +112,7 @@ stack or an executor.
 
 ## picobootx-rp2350
 
-### 0.6.0 - Unreleased
+### 0.6.0 - 2026-11-29
 
 - Added `usb::set_nak`.
 - Updated for `picobootx` 0.6.0.
@@ -177,7 +177,7 @@ a small transmit FIFO serves those types itself.
 
 ## picobootx-embassy
 
-### 0.6.0 - Unreleased
+### 0.6.0 - 2026-11-29
 
 To upgrade:
 - Pass `Some(&shared)` or `None` to `PicobootClass::new` in place of the flash

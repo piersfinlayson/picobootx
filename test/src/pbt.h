@@ -12,7 +12,7 @@
 // What the harness supplies is everything on the other side of picobootx's two
 // boundaries:
 //
-//   the wire        an implementation of the picoboot_vendor_* API, plus the
+//   the wire        an implementation of the picoboot_tinyusb transport, plus the
 //                   two tinyusb control-transfer entry points, backed by packet
 //                   queues rather than a USB bus  (pbt_wire.c)
 //
@@ -34,7 +34,7 @@
 #include "picobootx.h"
 #include "picobootx_impl.h"
 #include "picobootx_private.h"
-#include "picobootx_vendor.h"
+#include "picobootx_tinyusb.h"
 
 // ---------------------------------------------------------------------------
 // Fixed choices the harness makes
@@ -203,9 +203,13 @@ extern picoboot_custom_ops_t pbt_custom_ops;
 // Whether picoboot_init is given pbt_custom_ops.  Defaults to false.
 extern bool pbt_use_custom;
 
-// Whether picoboot_init is given a 256-byte flash write buffer.  Defaults to
+// Whether the shared block has a 256-byte flash write buffer.  Defaults to
 // true.  Clearing it is how the WRITE-to-flash refusal path is armed.
 extern bool pbt_use_flash_buf;
+
+// Whether picoboot_init is passed the shared block.  Defaults to true.  Without
+// it an instance has no flash write buffer and takes no part in the lock.
+extern bool pbt_use_shared;
 
 // The context pointer picoboot_init is given, which picobootx.h says is "handed
 // back untouched on every call".  Defaults to NULL, which is every scenario
@@ -223,6 +227,58 @@ pb_state_block_t *pbt_state(void);
 
 // What the library is doing.
 pb_state_t pbt_cur_state(void);
+
+// Whether pbt_start has run in this scenario.
+bool pbt_started(void);
+
+// The shared block both instances are passed when pbt_use_shared is set.
+pb_shared_t *pbt_shared(void);
+
+// Zeroed storage of a size and alignment an implementation asks for, never
+// freed.
+void *pbt_alloc_block(size_t size, size_t align);
+
+// Put the second instance back to before it was started.  Whatever begins a
+// scenario calls this.
+void pbt_plain_reset(void);
+
+// ---------------------------------------------------------------------------
+// A second instance
+//
+// On a transport that neither acknowledges nor halts - the shape of an I2C
+// register interface - with the same ops, custom ops and context as the
+// first.  The suite's pump runs it once started.  See pbt_plain.c.
+// ---------------------------------------------------------------------------
+
+// Start it with this shared block, or none.
+void              pbt_plain_start(pb_shared_t *shared);
+
+// Start it as the core suite's first instance is started, with the shared
+// block if pbt_use_shared is set.
+void              pbt_plain_start_shared(void);
+pb_state_block_t *pbt_plain_state(void);
+pb_state_t        pbt_plain_cur_state(void);
+void              pbt_plain_task(void);
+
+// The phase the instance last gave its transport.
+pb_phase_t pbt_plain_phase(void);
+
+// The host writes bytes.  A whole 32-byte command is taken in
+// PB_PHASE_COMMAND, and anything is taken in PB_PHASE_OUT.  Every other write
+// is discarded and logged as plain_discarded.
+void pbt_plain_send(const void *data, uint32_t len);
+void pbt_plain_send_cmd(const picoboot_cmd_t *cmd);
+
+// The host reads up to len bytes and is told how many it got.  Outside
+// PB_PHASE_IN it gets none.
+uint32_t pbt_plain_read(void *buf, uint32_t len);
+
+// picoboot_status for the instance, copied.
+picoboot_status_t pbt_plain_status(void);
+
+// Send a command, pump both instances, and return the status code.  Core suite
+// only.
+pb_status_t pbt_plain_run_cmd(const picoboot_cmd_t *cmd);
 
 // ---------------------------------------------------------------------------
 // The device model
@@ -530,22 +586,22 @@ void pbt_wire_tx_fifo(uint32_t bytes);
 // ---------------------------------------------------------------------------
 // Transport faults
 //
-// picoboot_vendor_* is an interface picobootx offers and an integrator
+// picoboot_transport_t is an interface picobootx offers and an integrator
 // implements, and picobootx defends against one that accepts less than it was
 // handed, or hands back less than it said it had.  Each of these arms that for
 // one call, so a scenario can show what the library does with it and then that
 // the next call is served normally.
 // ---------------------------------------------------------------------------
 
-// Make the next picoboot_vendor_send_zlp refuse, as the device's does when the
+// Make the next send_ack refuse, as the device's does when the
 // IN endpoint is still claimed by a transfer that has not completed.
 void pbt_wire_refuse_zlp(void);
 
-// Make the next picoboot_vendor_read return at most this many bytes, whatever
-// picoboot_vendor_available reported, consuming only what it returned.
+// Make the next rx_read return at most this many bytes, whatever rx_available
+// reported, consuming only what it returned.
 void pbt_wire_short_read(uint32_t bytes);
 
-// Make the next picoboot_vendor_write accept at most this many bytes.
+// Make the next tx_write accept at most this many bytes.
 void pbt_wire_short_write(uint32_t bytes);
 
 // ---------------------------------------------------------------------------
@@ -761,5 +817,7 @@ extern const pbt_suite_t pbt_suite_transport;
 extern const pbt_suite_t pbt_suite_ops;
 extern const pbt_suite_t pbt_suite_bootrom;
 extern const pbt_suite_t pbt_suite_quirks;
+extern const pbt_suite_t pbt_suite_instances;
+extern const pbt_suite_t pbt_suite_abort;
 
 #endif // PICOBOOTX_TEST_PBT_H

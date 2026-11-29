@@ -21,6 +21,9 @@ void usbt_dcd_reset(void);
 // Reset the model and tell tinyusb the bus was reset.
 void usbt_dcd_bus_reset(void);
 
+// Report that the host has gone, as a controller does when VBUS drops.
+void usbt_dcd_unplug(void);
+
 // Deliver a SETUP packet, which is how every control transfer starts.
 void usbt_dcd_setup(const uint8_t setup[8]);
 

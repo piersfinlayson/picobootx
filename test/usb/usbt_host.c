@@ -97,6 +97,13 @@ void usbt_bus_reset(void) {
     usbt_settle();
 }
 
+void usbt_detach(void) {
+    s_in_pid  = 0;
+    s_out_pid = 0;
+    usbt_dcd_unplug();
+    usbt_settle();
+}
+
 // ---------------------------------------------------------------------------
 // Control transfers
 // ---------------------------------------------------------------------------

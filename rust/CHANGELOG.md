@@ -1,20 +1,43 @@
-# Changelog — the Rust crates
+# Changelog
 
-This is the three crates in this directory.  The C library in [src](../src) and
-[include](../include) carries its own version and its own changelog, in
-[CHANGELOG.md](../CHANGELOG.md).
+The Rust crates in this directory, each versioned separately.  The C library
+has its own changelog, [CHANGELOG.md](../CHANGELOG.md).
 
-The three are versioned independently, so each has a section of its own here,
-newest first within it.  They follow [semantic versioning](https://semver.org),
-and before 1.0.0 a minor version may change the API.
+They follow [semantic versioning](https://semver.org).  Before 1.0.0 a minor
+version may break the API.
 
-`picobootx-rp2350` and `picobootx-embassy` both put `picobootx`'s own types in
-their signatures, so a consumer holding two versions of `picobootx` gets types
-that do not unify.  A `picobootx` release therefore moves both of them too.
-
-[RELEASE.md](../RELEASE.md) is how a release is made.
+A new minor version of `picobootx` comes with new versions of
+`picobootx-rp2350` and `picobootx-embassy`, because their APIs use its types.
 
 ## picobootx
+
+### 0.6.0 - Unreleased
+
+One device can serve PICOBOOT over more than one connection at once, for
+example USB and I2C.
+
+To upgrade:
+- Create a `Shared` holding the flash page, and pass `Some(&shared)` to
+  `Picoboot::new` in place of the flash page and the endpoints.
+- Replace `Picoboot::on_control` with `Picoboot::reset` and `Picoboot::status`,
+  and decode the `INTERFACE_RESET` and `GET_COMMAND_STATUS` requests in your USB
+  code.  `Control`, `Request`, `RequestType`, `Recipient` and `Stage` are
+  removed.
+- In your `Transport`, replace `set_rx_paused` with `phase`.
+- Remove the `Direction` argument from `is_stalled` and `set_stalled`.  They act
+  on both endpoints, and `Direction` is removed.
+
+Also:
+- `Transport::acks` and `Transport::halts` default to true.  Return false for a
+  connection without acknowledgements or halts.
+- Instances passed the same `Shared` run one command at a time.  A second
+  command fails with `Status::InvalidState` until the first finishes.
+- Added `Picoboot::abort`, to end a command when the host has stopped part way
+  through.
+- `Ops::flash_erase` is called once per 64KB block or 4KB sector, so the
+  connection is served during a long erase.
+- `INTERFACE_RESET` clears the token and command ID in the status, as the
+  RP2350 boot ROM does.
 
 ### 0.5.0 - 2026-10-27
 
@@ -89,6 +112,11 @@ stack or an executor.
 
 ## picobootx-rp2350
 
+### 0.6.0 - Unreleased
+
+- Added `usb::set_nak`.
+- Updated for `picobootx` 0.6.0.
+
 ### 0.5.0 - 2026-10-27
 
 - `reboot` replaces `reboot_prepare` and `reboot_execute`.
@@ -148,6 +176,23 @@ a small transmit FIFO serves those types itself.
 ### 0.1.0 - 2026-08-26
 
 ## picobootx-embassy
+
+### 0.6.0 - Unreleased
+
+To upgrade:
+- Pass `Some(&shared)` or `None` to `PicobootClass::new` in place of the flash
+  page.
+- If you implement `EndpointControl` yourself, implement `set_nak`.
+
+Also:
+- A command sent before the host has collected the whole reply to the last
+  one is NAKed, as the RP2350 boot ROM does.  It used to be accepted, and the
+  rest of the old reply was sent as its answer.
+- Added `PicobootClass::abort`.
+- A detach resets the instance, as a bus reset does.
+- A host that recovers from an error with `INTERFACE_RESET` alone no longer
+  loses its next packet.
+- Updated for `picobootx` 0.6.0.
 
 ### 0.5.0 - 2026-10-27
 

@@ -752,6 +752,235 @@ static void scenario_flash_erase_without_its_callbacks_is_refused(void) {
     PBT_CHECK_EQ(pbt_count("op_flash_erase"), 0);
 }
 
+// The blocks FLASH_ERASE hands flash_erase, in the order it hands them.
+typedef struct {
+    uint32_t addr;
+    uint32_t size;
+} erase_block_t;
+
+// Checks the erase calls the log holds against the blocks expected.
+static void check_erase_blocks(const char *what, const erase_block_t *blocks,
+                               uint32_t count) {
+    if ((uint32_t)pbt_count("op_flash_erase") != count) {
+        pbt_fail(__FILE__, __LINE__, "%s: %u blocks erased, expected %u", what,
+                 (unsigned)pbt_count("op_flash_erase"), (unsigned)count);
+        return;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const pbt_event_t *e = pbt_nth("op_flash_erase", i);
+        if (e->a0 != blocks[i].addr || e->a1 != blocks[i].size) {
+            pbt_fail(__FILE__, __LINE__,
+                     "%s: block %u was 0x%08x+0x%x, expected 0x%08x+0x%x", what,
+                     (unsigned)i, e->a0, e->a1, blocks[i].addr, blocks[i].size);
+        }
+    }
+}
+
+static void scenario_flash_erase_divides_a_range_as_the_boot_rom_does(void) {
+    const uint32_t B = RP2350_FLASH_BASE;
+    const struct {
+        const char   *what;
+        uint32_t      addr;
+        uint32_t      size;
+        erase_block_t blocks[6];
+        uint32_t      count;
+    } cases[] = {
+        { "one sector", B, SECTOR, { { B, SECTOR } }, 1 },
+        { "one aligned block", B + 0x10000u, 0x10000u,
+          { { B + 0x10000u, 0x10000u } }, 1 },
+        { "an unaligned start and end", B + 0xF000u, 0x13000u,
+          { { B + 0xF000u, SECTOR }, { B + 0x10000u, 0x10000u },
+            { B + 0x20000u, SECTOR }, { B + 0x21000u, SECTOR } }, 4 },
+        { "an aligned start and an unaligned end", B + 0x10000u, 0x11000u,
+          { { B + 0x10000u, 0x10000u }, { B + 0x20000u, SECTOR } }, 2 },
+        { "too little left to make a block", B + 0xD000u, 0x5000u,
+          { { B + 0xD000u, SECTOR }, { B + 0xE000u, SECTOR },
+            { B + 0xF000u, SECTOR }, { B + 0x10000u, SECTOR },
+            { B + 0x11000u, SECTOR } }, 5 },
+        { "no bytes", B, 0u, { { 0u, 0u } }, 0 },
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        pbt_begin();
+        memset(pbt_flash(), 0x00u, PBT_FLASH_MODELLED);
+        pbt_start();
+
+        picoboot_cmd_t cmd = pbt_cmd(PB_CMD_FLASH_ERASE, 0x08u, 0u);
+        pbt_args_addr_size(&cmd, cases[i].addr, cases[i].size);
+        pb_status_t got = pbt_run_cmd(&cmd);
+        if (got != PB_STATUS_OK) {
+            pbt_fail(__FILE__, __LINE__, "%s: %s", cases[i].what,
+                     pbt_status_name((int)got));
+        }
+        check_erase_blocks(cases[i].what, cases[i].blocks, cases[i].count);
+
+        // The range is erased and nothing either side of it.
+        uint32_t first = cases[i].addr - B;
+        uint32_t end   = first + cases[i].size;
+        for (uint32_t o = 0; o < PBT_FLASH_MODELLED; o++) {
+            uint8_t want = (o >= first && o < end) ? 0xFFu : 0x00u;
+            if (pbt_flash()[o] != want) {
+                pbt_fail(__FILE__, __LINE__, "%s: flash byte 0x%x is 0x%02x",
+                         cases[i].what, o, pbt_flash()[o]);
+                break;
+            }
+        }
+    }
+}
+
+// An integrator's own erase callbacks, which admit a range that isn't a whole
+// number of sectors.  The defaults refuse one, so only an integrator's prepare
+// reaches the last piece of a range, which is shorter than a sector.
+static pb_status_t op_admit_any_erase(const pb_addr_size_args_t *args,
+                                      void *ctx) {
+    (void)args;
+    (void)ctx;
+    return PB_STATUS_OK;
+}
+
+static pb_status_t op_record_erase(const pb_addr_size_args_t *args, void *ctx) {
+    (void)ctx;
+    pbt_log("op_flash_erase", args->addr, args->size, 0, 0);
+    return PB_STATUS_OK;
+}
+
+static void scenario_flash_erase_ends_on_what_is_left_of_a_range(void) {
+    const uint32_t B = RP2350_FLASH_BASE;
+    const struct {
+        const char   *what;
+        uint32_t      addr;
+        uint32_t      size;
+        erase_block_t blocks[2];
+        uint32_t      count;
+    } cases[] = {
+        { "less than a sector", B + 0x1000u, 0x800u,
+          { { B + 0x1000u, 0x800u } }, 1 },
+        { "a block and part of a sector", B + 0x10000u, 0x10800u,
+          { { B + 0x10000u, 0x10000u }, { B + 0x20000u, 0x800u } }, 2 },
+    };
+
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        pbt_begin();
+        pbt_ops.flash_erase_prepare = op_admit_any_erase;
+        pbt_ops.flash_erase = op_record_erase;
+        pbt_start();
+
+        picoboot_cmd_t cmd = pbt_cmd(PB_CMD_FLASH_ERASE, 0x08u, 0u);
+        pbt_args_addr_size(&cmd, cases[i].addr, cases[i].size);
+        PBT_CHECK_STATUS(pbt_run_cmd(&cmd), PB_STATUS_OK);
+        check_erase_blocks(cases[i].what, cases[i].blocks, cases[i].count);
+    }
+}
+
+// Starts an erase of four blocks and takes it as far as the first task pass,
+// which runs the command and erases nothing.
+static picoboot_cmd_t start_four_block_erase(void) {
+    picoboot_cmd_t cmd = pbt_cmd(PB_CMD_FLASH_ERASE, 0x08u, 0u);
+    pbt_args_addr_size(&cmd, RP2350_FLASH_BASE + 0xF000u, 0x13000u);
+    pbt_host_send_cmd(&cmd);
+    pbt_task();
+    return cmd;
+}
+
+static void scenario_flash_erase_runs_a_block_per_task_pass(void) {
+    pbt_begin();
+    memset(pbt_flash(), 0x00u, PBT_FLASH_MODELLED);
+    pbt_start();
+
+    picoboot_cmd_t cmd = start_four_block_erase();
+    PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_ERASE);
+    PBT_CHECK_EQ(pbt_count("op_flash_erase_prepare"), 1);
+    PBT_CHECK_EQ(pbt_count("op_flash_erase"), 0);
+
+    // Between passes the control endpoint is served, and the status is the
+    // erase's, still in progress.
+    for (int32_t block = 1; block <= 3; block++) {
+        pbt_task();
+        PBT_CHECK_EQ(pbt_count("op_flash_erase"), block);
+        PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_ERASE);
+
+        picoboot_status_t status;
+        PBT_REQUIRE(pbt_ctrl_get_status(&status));
+        PBT_CHECK_STATUS(status.status_code, PB_STATUS_OK);
+        PBT_CHECK_EQ(status.token, cmd.token);
+        PBT_CHECK_EQ(status.cmd_id, PB_CMD_FLASH_ERASE);
+        PBT_CHECK_EQ(status.in_progress, 1u);
+    }
+
+    // A command sent while the erase runs is not taken.
+    picoboot_cmd_t next = pbt_cmd(PB_CMD_EXIT_XIP, 0x00u, 0u);
+    pbt_host_send_cmd(&next);
+    PBT_CHECK_EQ(pbt_count("packet_out_paused"), 1);
+
+    // The last block ends the command.
+    pbt_task();
+    PBT_CHECK_EQ(pbt_count("op_flash_erase"), 4);
+    PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_AWAIT_ZLP);
+    pbt_complete_tx();
+    PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_IDLE);
+
+    picoboot_status_t done;
+    PBT_REQUIRE(pbt_ctrl_get_status(&done));
+    PBT_CHECK_STATUS(done.status_code, PB_STATUS_OK);
+    PBT_CHECK_EQ(done.in_progress, 0u);
+
+    // And a command is taken again.
+    PBT_CHECK_STATUS(pbt_run_cmd(&next), PB_STATUS_OK);
+    PBT_CHECK_EQ(pbt_count("op_exit_xip"), 1);
+}
+
+static void scenario_flash_erase_stops_at_a_reset(void) {
+    pbt_begin();
+    memset(pbt_flash(), 0x00u, PBT_FLASH_MODELLED);
+    pbt_start();
+
+    start_four_block_erase();
+    pbt_task();
+    pbt_task();
+    PBT_REQUIRE(pbt_count("op_flash_erase") == 2);
+
+    PBT_REQUIRE(pbt_ctrl_interface_reset());
+    pbt_pump();
+
+    PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_IDLE);
+    PBT_CHECK_EQ(pbt_count("op_flash_erase"), 2);
+
+    picoboot_status_t status;
+    PBT_REQUIRE(pbt_ctrl_get_status(&status));
+    PBT_CHECK_EQ(status.in_progress, 0u);
+
+    // The two blocks before the reset are erased, and the two after it are
+    // not.
+    PBT_CHECK_EQ(pbt_flash()[0xF000u], 0xFFu);
+    PBT_CHECK_EQ(pbt_flash()[0x1FFFFu], 0xFFu);
+    PBT_CHECK_EQ(pbt_flash()[0x20000u], 0x00u);
+    PBT_CHECK_EQ(pbt_flash()[0x21FFFu], 0x00u);
+}
+
+static pb_status_t erase_refusing_the_second_block(const pb_addr_size_args_t *args,
+                                                   void *ctx) {
+    pbt_log("op_flash_erase", args->addr, args->size, 0, 0);
+    if (pbt_count("op_flash_erase") == 2) {
+        return PB_STATUS_INVALID_ADDRESS;
+    }
+    return picoboot_default_flash_erase(args, ctx);
+}
+
+static void scenario_a_failed_block_ends_the_erase(void) {
+    pbt_begin();
+    memset(pbt_flash(), 0x00u, PBT_FLASH_MODELLED);
+    pbt_ops.flash_erase = erase_refusing_the_second_block;
+    pbt_start();
+
+    picoboot_cmd_t cmd = pbt_cmd(PB_CMD_FLASH_ERASE, 0x08u, 0u);
+    pbt_args_addr_size(&cmd, RP2350_FLASH_BASE + 0xF000u, 0x13000u);
+    PBT_CHECK_STATUS(pbt_run_cmd(&cmd), PB_STATUS_INVALID_ADDRESS);
+    PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_STALLED);
+    PBT_CHECK_EQ(pbt_count("op_flash_erase"), 2);
+    PBT_CHECK_EQ(pbt_flash()[0xF000u], 0xFFu);
+    PBT_CHECK_EQ(pbt_flash()[0x10000u], 0x00u);
+}
+
 // ---------------------------------------------------------------------------
 // OTP_WRITE
 // ---------------------------------------------------------------------------
@@ -1045,6 +1274,16 @@ static const pbt_scenario_t k_scenarios[] = {
       scenario_flash_erase_alignment_and_range },
     { "FLASH_ERASE needs every bootrom routine before it starts",
       scenario_flash_erase_needs_every_bootrom_routine },
+    { "FLASH_ERASE divides a range as the boot ROM does",
+      scenario_flash_erase_divides_a_range_as_the_boot_rom_does },
+    { "FLASH_ERASE ends on what is left of a range an integrator admits",
+      scenario_flash_erase_ends_on_what_is_left_of_a_range },
+    { "FLASH_ERASE erases a block per task pass, in progress until the last",
+      scenario_flash_erase_runs_a_block_per_task_pass },
+    { "FLASH_ERASE stops between blocks at a reset",
+      scenario_flash_erase_stops_at_a_reset },
+    { "FLASH_ERASE ends at a block that fails",
+      scenario_a_failed_block_ends_the_erase },
     { "FLASH_ERASE without either of its callbacks is refused",
       scenario_flash_erase_without_its_callbacks_is_refused },
     { "OTP_WRITE sets the rows it was asked for",

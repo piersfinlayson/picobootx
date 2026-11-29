@@ -4,21 +4,32 @@
 
 //! How the protocol reaches the wire.
 
-/// Which of the two bulk endpoints.
+/// What the host may do next.  The protocol passes it to its transport on every
+/// change of state.
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Direction {
-    /// Host to device.
-    Out,
-    /// Device to host.
-    In,
+pub enum Phase {
+    /// Send a command.
+    Command = 0,
+    /// Send data, or the acknowledgement of a device-to-host transfer.
+    Out = 1,
+    /// Read data.
+    In = 2,
+    /// Nothing.  A command has been taken and not yet run.
+    Closed = 3,
 }
 
-/// The two bulk endpoints, and the halt state of each.
+/// A queue of bytes from the host and a queue of bytes to it, and the halt
+/// state of a USB transport's two bulk endpoints.
 ///
-/// A FIFO in each direction rather than one packet at a time, because that is
+/// A queue in each direction rather than one packet at a time, because that is
 /// what the protocol needs: a command arrives whole or not at all, a data phase
-/// is written until the endpoint has no more room, and an acknowledgement has
-/// to be queued behind whatever is already there.
+/// is written until the queue has no more room, and an acknowledgement has to
+/// be queued behind whatever is already there.
+///
+/// A transport that doesn't acknowledge, or doesn't halt, returns false from
+/// [`acks`](Self::acks) or [`halts`](Self::halts), and the methods behind each
+/// are then never called.
 pub trait Transport {
     /// How many bytes the transmit FIFO holds when it is empty — the most
     /// `tx_available` can ever report.
@@ -63,6 +74,15 @@ pub trait Transport {
     /// queue has them.
     fn tx_pending(&self) -> bool;
 
+    /// Whether this transport acknowledges a command with the packet the
+    /// protocol calls a zero-length packet.
+    ///
+    /// Without one a command completes as soon as it has run, and a
+    /// device-to-host transfer as soon as the host has the last byte.
+    fn acks(&self) -> bool {
+        true
+    }
+
     /// Acknowledge a command with the short packet the protocol calls a
     /// zero-length packet.  False if it could not be queued.
     ///
@@ -71,15 +91,20 @@ pub trait Transport {
     /// on any packet shorter than the endpoint's, and one byte is shorter.
     fn send_ack(&mut self) -> bool;
 
-    /// Whether this endpoint is halted.
-    fn is_stalled(&self, dir: Direction) -> bool;
-
-    /// Halt or unhalt this endpoint.
-    fn set_stalled(&mut self, dir: Direction, stalled: bool);
-
-    /// Stop taking packets from the host, or start again.
+    /// Whether this transport halts its endpoints on a failure.
     ///
-    /// Paused, the transport refuses what the host offers rather than halting,
-    /// so there is nothing for the host to clear.
-    fn set_rx_paused(&mut self, paused: bool);
+    /// Without halting, a failure sets the status, both queues are dropped,
+    /// and the next command is taken.
+    fn halts(&self) -> bool {
+        true
+    }
+
+    /// Whether either endpoint is halted.
+    fn is_stalled(&self) -> bool;
+
+    /// Halt or unhalt both endpoints.
+    fn set_stalled(&mut self, stalled: bool);
+
+    /// What the host may do next.
+    fn phase(&mut self, phase: Phase);
 }

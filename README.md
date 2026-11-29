@@ -16,64 +16,75 @@ picobootx also interoperates with third-party host tools that support picoboot, 
 
 picobootx is used by [One ROM](https://onerom.org), the most flexible replacement ROM for your retro system, for live reprogramming and control of One ROM.  One ROM is from the same author as picobootx.
 
-## The two implementations
+## C and Rust
 
-Both speak the same protocol, and every conformance scenario runs against both, so the two agree rather than merely both passing.  Pick by what the firmware around them is written in.
+- **C:** [src](src) and [include](include), used from a `git clone` of a
+  release tag.  A tinyusb transport is included.
+- **Rust:** crates on crates.io, in [rust](rust):
+  - `picobootx`, the protocol
+  - `picobootx-rp2350`, the RP2350 operations
+  - `picobootx-embassy`, a device class for embassy-usb
 
-- **C** — [src](src) and [include](include).  Vendored by `git clone` at a tag.  It comes pre-integrated with tinyusb, replacing tinyusb's own vendor device implementation.  [INTEGRATION.md](INTEGRATION.md) is its integration guide, and [examples/tinyusb](examples/tinyusb/README.md) a complete device.
-- **Rust** — [rust](rust), three crates on crates.io.  `picobootx` is the protocol, knowing nothing about a part or a USB stack.  `picobootx-rp2350` is what an RP2350 does when a host asks it something.  `picobootx-embassy` is the embassy-usb half, and [examples/embassy](examples/embassy/README.md) a complete device built on it.
+Both pass the same conformance suites.  The C and the Rust have separate
+versions and changelogs, [CHANGELOG.md](CHANGELOG.md) and
+[rust/CHANGELOG.md](rust/CHANGELOG.md).
 
-The two are versioned and released independently — [CHANGELOG.md](CHANGELOG.md) and [rust/CHANGELOG.md](rust/CHANGELOG.md), by way of [RELEASE.md](RELEASE.md).  A version number shared between them means nothing.
+## Getting started
+
+- **C:** [INTEGRATION.md](INTEGRATION.md) is the integration guide.
+  [examples/tinyusb](examples/tinyusb/README.md) is a complete bare-metal
+  device using tinyusb and
+  [pico-sdkless](https://github.com/piersfinlayson/pico-sdkless).  Use
+  `make example` to build it.
+- **Rust:** the crates' documentation is on
+  [docs.rs](https://docs.rs/picobootx).
+  [examples/embassy](examples/embassy/README.md) is the same device built on
+  [embassy](https://embassy.dev).  Use `make example-embassy` to build it.
 
 ## Features
 
-- Compatible with Raspberry Pi's picotool. 
-- Compatible with third-party picoboot host tools, including [pico⚡flash](https://picoflash.org) and the [Rust picoboot crate](https://docs.rs/picoboot/latest/picoboot/).
-- Extremely low resource usage, and no allocator.  In C the state block is yours to place statically or dynamically, with a choice of how much memory to give it, and in Rust the `Picoboot` value is yours to place the same way.  The 256-byte page buffer a flash write needs is optional in both.
-- Flexible USB implementation allows other (non-vendor) interfaces to be exposed alongside picoboot.
-- Allows the PICOBOOT protocol to be extended with custom commands following the overall PICOBOOT commands structure, using a custom magic value in the header.  The command ID space is yours entirely, and a custom command can either complete with no data phase, or return data of any length to the host.  (Host to device data phases for custom commands are not yet supported - see [Limitations](#limitations).)
-- No dependency on Raspberry Pi's Pico SDK.
-- Every line and every function of the C covered by the included conformance suite, and the Rust held to a per-file floor by the same run.
+- No allocator.  The application allocates picobootx's state.
+- The 256-byte flash write buffer is optional.  Without it, flash can't be
+  written.
+- Other USB interfaces can be served alongside PICOBOOT.
+- One device can serve PICOBOOT over more than one connection, for example USB
+  and I2C.  One command runs at a time.
+- Custom commands use PICOBOOT's command format with their own magic value.  A
+  custom command can return any amount of data to the host.
+- The Pico SDK isn't required.
+- The conformance suites cover every line and function of the C.
 
-## Getting Started
+## Protocol
 
-**In C**, see [the integration guide](INTEGRATION.md) for how to integrate picobootx into your own project, and [the tinyusb example](examples/tinyusb/README.md) for a complete, working, bare-metal picobootx implementation using tinyusb and [pico-sdkless](https://github.com/piersfinlayson/pico-sdkless), which can be used as a reference for your own implementation.  `make example` builds it.
+PICOBOOT is described in the RP2040 and RP2350 datasheets.  picobootx follows
+the RP2350 datasheet.
 
-**In Rust**, add the crates you need and see their documentation on [docs.rs](https://docs.rs/picobootx) — `picobootx` for the protocol, `picobootx-rp2350` for the RP2350 operations, `picobootx-embassy` for a device on embassy-usb.  [The embassy example](examples/embassy/README.md) is the same device as the tinyusb one, built on [embassy](https://embassy.dev), and `make example-embassy` builds it.
+## tinyusb
 
-## PICOBOOT Protocol
+picobootx's tinyusb transport replaces tinyusb's vendor class.  The vendor
+class can't stall an endpoint or send a zero length packet when the protocol
+requires one.  picobootx builds against a
+[fork of tinyusb](https://github.com/piersfinlayson/tinyusb) that adds endpoint
+stalls.
 
-The PICOBOOT protocol is documented in the RP2040 and RP2350 datasheets.  picobootx follows the RP2350 datasheet, and does not currently fully implement RP2040 support.
-
-## USB stack integration
-
-picobootx comes pre-integrated with tinyusb, and is intended to replace tinyusb's default vendor device implementation as tinyusb's vendor device implementation has some limitations that make it unsuitable for picoboot protocol support, including:
-- no support for stalling/unstalling endpoints
-- no ability to send a ZLP (zero length packet) on demand as required by the protocol.
-
-The heart of picobootx is intended to be USB stack agnostic and easy to port to other USB stacks (or even other physical layers).
-
-The Rust picobootx in [rust](rust) is integrated with embassy-usb by the `picobootx-embassy` crate, which supplies the driver task, the transport and the control handler that embassy-usb asks a class for.  [examples/embassy](examples/embassy/README.md) is a whole device built on it, and [test/hw](test/hw/README.md) is the firmwares and host driver that exercise both implementations on a real board.
+The C core doesn't depend on tinyusb.  A transport is a table of functions,
+`picoboot_transport_t`, so picobootx can be served over another USB stack or
+another connection.
 
 ## Testing
 
-Two conformance suites, a bridge that puts picobootx on a real USB bus for real
-host tools, and the crates' own tests.  Everything compiles for the machine you
-are on, so none of it needs a board:
-
 ```bash
 make test
+make test LIB=rust
 ```
-
-[TESTING.md](TESTING.md) is what each suite covers, how to run one on its own,
-and how coverage is measured and gated.
 
 ## Limitations
 
-Current limitations include:
-- No explicit RP2040 support
-- Only a single vendor interface is supported by the C tinyusb vendor implementation
-- Custom commands cannot receive a host to device data payload.  A custom command with a non-zero transfer length and the direction bit clear is stalled with `PB_STATUS_UNKNOWN_CMD` in C, `Status::UnknownCmd` in Rust.  Device to host data is supported, via the optional `fill` callback in `picoboot_custom_ops_t` and `Custom::fill` respectively.
+- The RP2040 isn't fully supported.
+- The tinyusb transport serves one PICOBOOT interface.
+- A custom command can't receive data from the host.  One with a host to device
+  data phase fails with `PB_STATUS_UNKNOWN_CMD` in C and `Status::UnknownCmd` in
+  Rust.
 
 ## License
 

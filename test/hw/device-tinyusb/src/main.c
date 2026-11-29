@@ -5,20 +5,20 @@
 // The C half of picobootx's hardware test.
 //
 // An instrument rather than an example.  It serves PICOBOOT on tinyusb the way
-// examples/tinyusb does, and adds two things a shipping device does not need -
-// a way back into BOOTSEL over USB, so the board is jumpered once and reflashed
-// from the host after that, and a window it tells the host it may write to.
+// examples/tinyusb does, and adds vendor requests a shipping device does not
+// need.  Among them are a way back into BOOTSEL over USB, so the board is
+// jumpered once and reflashed from the host after that, and a window it tells
+// the host it may write to.
 //
 // test/hw/device-embassy is the same instrument in Rust and test/hw/host drives
-// either.  Only the embassy one reports picobootx's own state and queues, since
-// the C library publishes nothing to report.
+// either.
 
 #define PICO_SL_IMPLEMENTATION
 #include "pico.h"
 #include "tusb_config.h"
 #include "picobootx.h"
 #include "picobootx_impl.h"
-#include "picobootx_vendor.h"
+#include "picobootx_tinyusb.h"
 // An instrument, in this tree, so it reads the protocol's state out of the
 // block rather than asking for an accessor no integrator has a use for.
 #include "picobootx_private.h"
@@ -56,6 +56,19 @@ uint32_t tusb_time_millis_api(void);
 // as the embassy device, so one host reads either.
 #define REQ_DIAG            0x46
 #define DIAG_REPLY_LEN      8
+
+// Abort the command in progress with picoboot_abort, which fails a command
+// waiting on the host for data by halting both bulk endpoints.  It reaches the
+// halt with whatever the command had armed still armed.  wValue is checked as
+// well, so a stray vendor request cannot abort a command.
+#define REQ_FAIL            0x48
+#define REQ_FAIL_VALUE      0xfa11
+
+// Read the bulk endpoints' buffer control words, IN then OUT, as the controller
+// holds them.  An armed buffer's word contains the data toggle it was armed
+// with, which no other request reports.
+#define REQ_BUF_CTRL        0x49
+#define BUF_CTRL_REPLY_LEN  8
 
 // Reboot into BOOTSEL, from the RP2350 bootrom's own reboot routine.
 #define REBOOT_TYPE_BOOTSEL 0x2
@@ -127,6 +140,10 @@ static uint32_t picoboot_state_buf[PICOBOOT_STATE_SIZE / 4];
 // Set up a convenient pointer to the state block
 #define picoboot_state ((pb_state_block_t *)picoboot_state_buf)
 
+// The shared block, which holds the flash page buffer
+static uint32_t picoboot_shared_buf[PICOBOOT_SHARED_SIZE / 4];
+#define picoboot_shared ((pb_shared_t *)picoboot_shared_buf)
+
 //
 // Main entry point
 //
@@ -140,19 +157,20 @@ void example_main(void) {
     // Set up USB hardware and PLL
     setup_usb();
 
-    // Initialize picoboot with the ops and state block we've set up
+    // WRITE to flash is served, which the flash checks need
+    picoboot_shared_init(picoboot_shared, flash_page_buf);
+
+    // Initialize picoboot with the ops and state block we've set up, before
+    // tinyusb, which can call app_picoboot_reset_cb once it is running
     picoboot_init(
         picoboot_state,
+        &picoboot_tinyusb,
+        picoboot_shared,
         &picoboot_ops,
         NULL,                   // No custom protocol support.  The refusal the
                                 // test needs comes from the standard read,
                                 // which the defaults refuse for an address
                                 // outside ROM, flash or SRAM.
-        flash_page_buf,         // WRITE to flash is served, which the flash
-                                // checks need
-        BOARD_TUD_RHPORT,       // Always 0 on RP2350
-        EPNUM_PICOBOOTX_OUT,    // EP OUT
-        EPNUM_PICOBOOTX_IN,     // EP IN
         NULL                    // No custom context needed
     );
 
@@ -180,6 +198,9 @@ void app_picoboot_rx_cb(uint32_t available_bytes) {
 }
 void app_picoboot_tx_cb(uint32_t sent_bytes) {
     picoboot_tx_cb(picoboot_state, sent_bytes);
+}
+void app_picoboot_reset_cb(void) {
+    picoboot_reset(picoboot_state);
 }
 
 // Answers the test's own vendor request asking where the host may work: the
@@ -211,13 +232,13 @@ static bool handle_diag(
 ) {
     static uint8_t reply[DIAG_REPLY_LEN];
 
-    uint16_t rx = (uint16_t)picoboot_vendor_available();
+    uint16_t rx = (uint16_t)picoboot_tinyusb->rx_available(&picoboot_tinyusb);
     uint16_t tx = (uint16_t)(CFG_TUD_PICOBOOT_TX_BUFSIZE -
-                             picoboot_vendor_write_available());
+                             picoboot_tinyusb->tx_available(&picoboot_tinyusb));
 
     reply[0] = (uint8_t)picoboot_state->state;
-    reply[1] = picoboot_vendor_is_endpoint_stalled(EPNUM_PICOBOOTX_OUT) ? 1u : 0u;
-    reply[2] = picoboot_vendor_is_endpoint_stalled(EPNUM_PICOBOOTX_IN) ? 1u : 0u;
+    reply[1] = usbd_edpt_stalled(BOARD_TUD_RHPORT, EPNUM_PICOBOOTX_OUT) ? 1u : 0u;
+    reply[2] = usbd_edpt_stalled(BOARD_TUD_RHPORT, EPNUM_PICOBOOTX_IN) ? 1u : 0u;
     reply[3] = usbd_edpt_busy(BOARD_TUD_RHPORT, EPNUM_PICOBOOTX_IN) ? 1u : 0u;
     reply[4] = (uint8_t)(rx & 0xffu);
     reply[5] = (uint8_t)(rx >> 8);
@@ -225,6 +246,20 @@ static bool handle_diag(
     reply[7] = (uint8_t)(tx >> 8);
 
     return tud_control_xfer(rhport, request, reply, DIAG_REPLY_LEN);
+}
+
+// The bulk endpoints' buffer control words, IN then OUT.
+static bool handle_buf_ctrl(
+    uint8_t rhport,
+    tusb_control_request_t const *request
+) {
+    static uint32_t reply[BUF_CTRL_REPLY_LEN / 4];
+
+    uint8_t ep = EPNUM_PICOBOOTX_OUT & 0x0fu;
+    reply[0] = usb_dpram->ep_buf_ctrl[ep].in;
+    reply[1] = usb_dpram->ep_buf_ctrl[ep].out;
+
+    return tud_control_xfer(rhport, request, reply, BUF_CTRL_REPLY_LEN);
 }
 
 // Invoked when a control transfer is received on vendor interface
@@ -277,6 +312,19 @@ bool tud_vendor_control_xfer_cb(
         if ((request->bRequest == REQ_DIAG) &&
             (request->bmRequestType_bit.direction == TUSB_DIR_IN)) {
             return handle_diag(rhport, request);
+        }
+
+        if ((request->bRequest == REQ_FAIL) &&
+            (request->bmRequestType_bit.direction == TUSB_DIR_OUT) &&
+            (request->wValue == REQ_FAIL_VALUE) &&
+            (request->wLength == 0)) {
+            picoboot_abort(picoboot_state);
+            return tud_control_status(rhport, request);
+        }
+
+        if ((request->bRequest == REQ_BUF_CTRL) &&
+            (request->bmRequestType_bit.direction == TUSB_DIR_IN)) {
+            return handle_buf_ctrl(rhport, request);
         }
     }
 

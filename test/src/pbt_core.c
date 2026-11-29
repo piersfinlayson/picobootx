@@ -207,6 +207,22 @@ picoboot_ops_t        pbt_ops;
 picoboot_custom_ops_t pbt_custom_ops;
 bool                  pbt_use_custom;
 bool                  pbt_use_flash_buf;
+bool                  pbt_use_shared;
+
+void *pbt_alloc_block(size_t size, size_t align) {
+    size_t rounded = (size + align - 1u) / align * align;
+    void  *block   = aligned_alloc(align, rounded);
+    if (!block) {
+        fprintf(stderr, "could not allocate %zu bytes at %zu-byte "
+                        "alignment\n", rounded, align);
+        abort();
+    }
+    // Zeroed, so a read before picoboot_init has a defined answer rather than
+    // whatever the allocator last held.  Every library here starts in the
+    // state numbered zero.
+    memset(block, 0, rounded);
+    return block;
+}
 void                 *pbt_ctx;
 
 // The library's state block is allocated where the entry points are called

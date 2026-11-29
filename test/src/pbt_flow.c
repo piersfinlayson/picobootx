@@ -19,28 +19,34 @@
 // The 256-byte page buffer WRITE accumulates into.
 static uint8_t s_flash_write_buf[256] __attribute__((aligned(4)));
 
-// The library's state block, allocated to exactly the size and alignment the
-// implementation under test asks for.  Exact rather than a fixed buffer with
-// room to spare, because the slack in a buffer is somewhere a write past the
-// end of the block lands without the sanitiser seeing it.
+// The library's state and shared blocks, allocated to exactly the size and
+// alignment the implementation under test asks for.  Exact rather than a fixed
+// buffer with room to spare, because the slack in a buffer is somewhere a write
+// past the end of the block lands without the sanitiser seeing it.
 static pb_state_block_t *s_state;
+static pb_shared_t      *s_shared;
+
+// Whether pbt_start has run this scenario.  A scenario may use only the second
+// instance, and an uninitialised state block is not one to run.
+static bool s_started;
+
+bool pbt_started(void) {
+    return s_started;
+}
 
 pb_state_block_t *pbt_state(void) {
     if (!s_state) {
-        size_t align = pbt_lib_state_align();
-        size_t size  = (pbt_lib_state_size() + align - 1u) / align * align;
-        s_state = aligned_alloc(align, size);
-        if (!s_state) {
-            fprintf(stderr, "could not allocate %zu bytes at %zu-byte "
-                            "alignment for the state block\n", size, align);
-            abort();
-        }
-        // Zeroed, so a read before picoboot_init has a defined answer rather
-        // than whatever the allocator last held.  Every library here starts in
-        // the state numbered zero.
-        memset(s_state, 0, size);
+        s_state = pbt_alloc_block(pbt_lib_state_size(), pbt_lib_state_align());
     }
     return s_state;
+}
+
+pb_shared_t *pbt_shared(void) {
+    if (!s_shared) {
+        s_shared = pbt_alloc_block(pbt_lib_shared_size(),
+                                   pbt_lib_shared_align());
+    }
+    return s_shared;
 }
 
 pb_state_t pbt_cur_state(void) {
@@ -58,6 +64,7 @@ void pbt_begin(void) {
 
     pbt_device_reset();
     pbt_wire_reset();
+    pbt_plain_reset();
     pbt_ops_reset();
     pbt_custom_ops_reset();
     pbt_token_reset();
@@ -66,20 +73,25 @@ void pbt_begin(void) {
 
     pbt_use_custom    = false;
     pbt_use_flash_buf = true;
+    pbt_use_shared    = true;
     pbt_ctx           = NULL;
+
+    s_started = false;
+    picoboot_shared_init(pbt_shared(), s_flash_write_buf);
 }
 
 void pbt_start(void) {
+    picoboot_shared_init(pbt_shared(),
+                         pbt_use_flash_buf ? s_flash_write_buf : NULL);
     picoboot_init(
         pbt_state(),
+        &picoboot_tinyusb,
+        pbt_use_shared ? pbt_shared() : NULL,
         &pbt_ops,
         pbt_use_custom ? &pbt_custom_ops : NULL,
-        pbt_use_flash_buf ? s_flash_write_buf : NULL,
-        PBT_RHPORT,
-        PBT_EP_OUT,
-        PBT_EP_IN,
         pbt_ctx
     );
+    s_started = true;
 }
 
 void pbt_recover(void) {
@@ -98,6 +110,16 @@ void pbt_recover(void) {
                  pbt_ep_stalled(PBT_EP_OUT) ? "halted" : "running",
                  pbt_ep_stalled(PBT_EP_IN) ? "halted" : "running");
     }
+}
+
+void pbt_plain_start_shared(void) {
+    pbt_plain_start(pbt_use_shared ? pbt_shared() : NULL);
+}
+
+pb_status_t pbt_plain_run_cmd(const picoboot_cmd_t *cmd) {
+    pbt_plain_send_cmd(cmd);
+    pbt_pump();
+    return (pb_status_t)pbt_plain_status().status_code;
 }
 
 pb_status_t pbt_run_cmd(const picoboot_cmd_t *cmd) {

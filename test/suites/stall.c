@@ -160,6 +160,12 @@ static void scenario_interface_reset_clears_everything(void) {
     picoboot_status_t status;
     PBT_REQUIRE(pbt_ctrl_get_status(&status));
     PBT_CHECK_STATUS(status.status_code, PB_STATUS_OK);
+
+    // The command the status named goes too, as on the RP2350 boot ROM.
+    PBT_REQUIRE(cmd.token != 0);
+    PBT_CHECK_EQ(status.token, 0);
+    PBT_CHECK_EQ(status.cmd_id, 0);
+    PBT_CHECK_EQ(status.in_progress, 0);
 }
 
 static void scenario_clear_halt_rearms_the_out_endpoint(void) {

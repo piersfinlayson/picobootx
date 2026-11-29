@@ -54,7 +54,24 @@
 #include "device/usbd.h"
 #include "device/usbd_pvt.h"
 #include "picobootx_private.h"
-#include "picobootx_vendor.h"
+#include "picobootx_impl.h"
+#include "picobootx_tinyusb.h"
+
+// picoboot_default_get_info produces a system information answer whole, in one
+// call, so the room the library can offer it has to reach the longest such
+// answer.  That room is bounded by the transmit FIFO, and a FIFO too small for
+// the answer never offers enough.  The default declines every call, the
+// transfer makes no progress, and the host waits on a reply that never comes.
+//
+// Failing the build says so where an integrator sizing the FIFO down would
+// otherwise meet it on the wire.  An integrator who needs a smaller FIFO than
+// this writes get_info themselves and serves the answer in pieces — see
+// picoboot_default_get_info in picobootx_impl.h.
+_Static_assert(CFG_TUD_PICOBOOT_TX_BUFSIZE >= PICOBOOT_SYS_INFO_MAX_BYTES,
+               "CFG_TUD_PICOBOOT_TX_BUFSIZE cannot hold the longest system "
+               "information answer, which picoboot_default_get_info produces "
+               "in a single call");
+
 
 // The vendor device's interface configuration.
 typedef struct {
@@ -62,9 +79,8 @@ typedef struct {
   uint8_t itf_num;
 
   // Whether the device is taking anything from the host.  Every path that could
-  // arm the receive endpoint checks it.  Nothing takes an armed buffer back -
-  // the port's abort busy-waits for a controller that never answers when there
-  // is nothing in flight.
+  // arm the receive endpoint checks it.  A pause doesn't take back a buffer
+  // already armed.
   bool rx_paused;
 
   // From this point, data is not cleared by bus reset
@@ -80,29 +96,14 @@ typedef struct {
 // Global picoboot vendor interface instances.
 static picoboot_interface_t p_itf;
 
-// Callbacks to be provided by the application that wraps picoboot.  It must
-// look up the picoboot state and call picoboot_rx_cb and picoboot_tx_cb with
-// the appropriate state pointer.
-//
-// If you get a linker error about these symbols, you need to provide an
-// implementation in your application code.  It can be as simple as just
-// calling picoboot_vendor_rx_cb() and picoboot_vendor_tx_cb() directly, with
-// the same state that you passed to picoboot_init().
-extern void app_picoboot_rx_cb(uint32_t available_bytes);
-extern void app_picoboot_tx_cb(uint32_t sent_bytes);
-
 //
 // Read API
 //
-uint32_t picoboot_vendor_available(void) {
+static uint32_t picoboot_vendor_available(void) {
     return tu_edpt_stream_read_available(&p_itf.rx_stream);
 }
 
-bool picoboot_vendor_peek(uint8_t *u8) {
-    return tu_edpt_stream_peek(&p_itf.rx_stream, u8);
-}
-
-uint32_t picoboot_vendor_read(void *buffer, uint32_t bufsize) {
+static uint32_t picoboot_vendor_read(void *buffer, uint32_t bufsize) {
     // tu_edpt_stream_read arms the endpoint as soon as the FIFO has room, which
     // is the one thing a pause has to stop.
     uint32_t n = tu_fifo_read_n(&p_itf.rx_stream.ff, buffer, (uint16_t)bufsize);
@@ -112,26 +113,28 @@ uint32_t picoboot_vendor_read(void *buffer, uint32_t bufsize) {
     return n;
 }
 
-void picoboot_vendor_read_clear(void) {
+static void picoboot_vendor_read_clear(void) {
     tu_edpt_stream_clear(&p_itf.rx_stream);
     if (!p_itf.rx_paused) {
         tu_edpt_stream_read_xfer(&p_itf.rx_stream);
     }
 }
 
-bool picoboot_vendor_read_xfer(void) {
+static bool picoboot_vendor_read_xfer(void) {
     if (p_itf.rx_paused) {
         return false;
     }
     return tu_edpt_stream_read_xfer(&p_itf.rx_stream);
 }
 
-void picoboot_vendor_read_pause(void) {
+// Paused, the endpoint refuses what the host offers rather than halting, so
+// there is nothing for the host to clear.
+static void picoboot_vendor_read_pause(void) {
     DEBUG("Pausing reads on endpoint %02X", p_itf.rx_stream.ep_addr);
     p_itf.rx_paused = true;
 }
 
-void picoboot_vendor_read_resume(void) {
+static void picoboot_vendor_read_resume(void) {
     DEBUG("Resuming reads on endpoint %02X", p_itf.rx_stream.ep_addr);
     p_itf.rx_paused = false;
     tu_edpt_stream_read_xfer(&p_itf.rx_stream);
@@ -140,51 +143,71 @@ void picoboot_vendor_read_resume(void) {
 //
 // Write API
 //
-uint32_t picoboot_vendor_write(const void *buffer, uint32_t bufsize) {
+static uint32_t picoboot_vendor_write(const void *buffer, uint32_t bufsize) {
     return tu_edpt_stream_write(&p_itf.tx_stream, buffer, (uint16_t)bufsize);
 }
 
-uint32_t picoboot_vendor_write_available(void) {
+static uint32_t picoboot_vendor_write_available(void) {
   return tu_edpt_stream_write_available(&p_itf.tx_stream);
 }
 
-uint32_t picoboot_vendor_write_flush(void) {
+static uint32_t picoboot_vendor_write_flush(void) {
   return tu_edpt_stream_write_xfer(&p_itf.tx_stream);
 }
 
-bool picoboot_vendor_write_clear(void) {
+// Clear the transmit FIFO, and discard any packet already armed for the host.
+// A packet left armed is served to the next command, which then answers the
+// question before it.
+static void picoboot_vendor_write_clear(void) {
   tu_edpt_stream_clear(&p_itf.tx_stream);
 
   // Clearing the FIFO leaves a packet the controller has already armed, and
   // that one is served to the next command.  The abort takes it back and puts
   // the data toggle back with it, since arming moved it.  A halted endpoint
-  // needs none of this - the stall discarded what it was carrying.
+  // needs none of this - halting took back what it was carrying.  A closed
+  // endpoint has nothing armed.
   uint8_t ep_addr = p_itf.tx_stream.ep_addr;
-  if (usbd_edpt_busy(p_itf.rhport, ep_addr) &&
+  if (ep_addr != 0 &&
+      usbd_edpt_busy(p_itf.rhport, ep_addr) &&
       !usbd_edpt_stalled(p_itf.rhport, ep_addr)) {
     DEBUG("Retracting the armed reply on endpoint %02X", ep_addr);
     usbd_edpt_abort_xfer(p_itf.rhport, ep_addr);
   }
-
-  return true;
 }
 
-// Management API
-bool picoboot_vendor_is_endpoint_stalled(uint8_t ep_addr) {
-    return usbd_edpt_stalled(p_itf.rhport, ep_addr);
-}
-
-bool picoboot_vendor_write_pending(void) {
+// Whether anything queued for the host has still to reach it - bytes in the
+// transmit FIFO, or a packet armed and not yet taken.
+static bool picoboot_vendor_write_pending(void) {
     return (tu_edpt_stream_write_available(&p_itf.tx_stream) <
             CFG_TUD_PICOBOOT_TX_BUFSIZE) ||
            usbd_edpt_busy(p_itf.rhport, p_itf.tx_stream.ep_addr);
 }
 
-void picoboot_vendor_stall_endpoint(uint8_t ep_addr) {
+//
+// Endpoint management
+//
+static bool picoboot_vendor_is_endpoint_stalled(uint8_t ep_addr) {
+    return usbd_edpt_stalled(p_itf.rhport, ep_addr);
+}
+
+static void picoboot_vendor_stall_endpoint(uint8_t ep_addr) {
     if (usbd_edpt_stalled(p_itf.rhport, ep_addr)) {
         // Already stalled
         DEBUG("Endpoint %02X already stalled", ep_addr);
         return;
+    }
+
+    // A buffer armed on the endpoint and not yet used, a reply packet the host
+    // hasn't taken or room for one it hasn't sent, moved the endpoint's data
+    // toggle when it was armed.  A halt drops the buffer and leaves the toggle
+    // where arming put it, and INTERFACE_RESET releases a halt without touching
+    // the toggle.  A host that recovers with INTERFACE_RESET alone would then be
+    // a packet out of step in this direction.  The abort takes the buffer back
+    // and the toggle with it, so either recovery a host chooses leaves both ends
+    // in step.
+    if (usbd_edpt_busy(p_itf.rhport, ep_addr)) {
+        DEBUG("Retracting the armed buffer on endpoint %02X before halting", ep_addr);
+        usbd_edpt_abort_xfer(p_itf.rhport, ep_addr);
     }
 
     // tinyusb stalling is a bit broken.  I had to add stall_unclaimed in
@@ -193,7 +216,7 @@ void picoboot_vendor_stall_endpoint(uint8_t ep_addr) {
     usbd_edpt_stall_unclaim(p_itf.rhport, ep_addr);
 }
 
-void picoboot_vendor_unstall_endpoint(uint8_t ep_addr) {
+static void picoboot_vendor_unstall_endpoint(uint8_t ep_addr, bool is_out) {
     bool was_stalled = usbd_edpt_stalled(p_itf.rhport, ep_addr);
     if (was_stalled) {
         // Again tinyusb unstalling is a bit broken.  It only provides an API
@@ -206,7 +229,7 @@ void picoboot_vendor_unstall_endpoint(uint8_t ep_addr) {
         DEBUG("Unstalling endpoint %02X", ep_addr);
         usbd_edpt_clear_stall_soft(p_itf.rhport, ep_addr);
     }
-    if (tu_edpt_dir(ep_addr) == TUSB_DIR_OUT) {
+    if (is_out) {
         // A stall killed the armed read transfer, so it has to be started
         // again.  Without a stall it is armed already, or closed because the
         // protocol owes the host packets, and the state change that follows
@@ -222,6 +245,150 @@ void picoboot_vendor_unstall_endpoint(uint8_t ep_addr) {
         DEBUG("Re-arm IN endpoint");
         picoboot_vendor_write_clear();
     }
+}
+
+// The acknowledgement the picoboot protocol describes as a zero-length packet.
+// Returns false if it could not be queued.
+//
+// What reaches the wire is a single zero byte rather than a packet of no bytes,
+// and the two do the same job.  The endpoint streams this driver is built on
+// will not begin a transfer from an empty FIFO, so a packet of no bytes cannot
+// be produced through them.  It does not need to be: a host's IN transfer ends
+// when it receives a packet shorter than the endpoint's 64 bytes, and one byte
+// is short.  The host's read therefore completes exactly as it would on a
+// packet of no bytes, returning one byte where the specification describes
+// none.
+//
+// picoboot_rx_cb accepts both forms as the host's acknowledgement in the other
+// direction, for the same reason.
+//
+// The write and the flush are checked separately because each can be refused on
+// its own: the write when the transmit FIFO has no room, and the flush when the
+// endpoint is already claimed by a transfer that has not completed.
+static bool picoboot_vendor_send_zlp(void) {
+    uint8_t buf[1] = {0};
+    uint8_t sent = picoboot_vendor_write(buf, 1);
+    if (sent != 1) {
+        LOG("Failed to send ZLP: sent %u bytes", sent);
+        return false;
+    }
+    sent = picoboot_vendor_write_flush();
+    if (sent != 1) {
+        LOG("Failed to flush ZLP: sent %u bytes", sent);
+        return false;
+    }
+    return true;
+}
+
+//
+// The transport picobootx's core drives.  There is one interface, so the
+// context is only the table's address.
+//
+static uint32_t tusb_rx_available(pb_tctx_t t) {
+    (void)t;
+    return picoboot_vendor_available();
+}
+
+static uint32_t tusb_rx_read(pb_tctx_t t, void *buf, uint32_t len) {
+    (void)t;
+    return picoboot_vendor_read(buf, len);
+}
+
+static void tusb_rx_clear(pb_tctx_t t) {
+    (void)t;
+    picoboot_vendor_read_clear();
+}
+
+// A phase that owes the host packets, or that has a command to run, takes
+// nothing from the host.  Every other phase does.
+static void tusb_phase(pb_tctx_t t, pb_phase_t phase) {
+    (void)t;
+    if (phase == PB_PHASE_IN || phase == PB_PHASE_CLOSED) {
+        picoboot_vendor_read_pause();
+    } else {
+        picoboot_vendor_read_resume();
+    }
+}
+
+static uint32_t tusb_tx_available(pb_tctx_t t) {
+    (void)t;
+    return picoboot_vendor_write_available();
+}
+
+static uint32_t tusb_tx_write(pb_tctx_t t, const void *buf, uint32_t len) {
+    (void)t;
+    return picoboot_vendor_write(buf, len);
+}
+
+static void tusb_tx_flush(pb_tctx_t t) {
+    (void)t;
+    picoboot_vendor_write_flush();
+}
+
+static void tusb_tx_clear(pb_tctx_t t) {
+    (void)t;
+    picoboot_vendor_write_clear();
+}
+
+static bool tusb_tx_pending(pb_tctx_t t) {
+    (void)t;
+    return picoboot_vendor_write_pending();
+}
+
+static bool tusb_send_ack(pb_tctx_t t) {
+    (void)t;
+    return picoboot_vendor_send_zlp();
+}
+
+static bool tusb_is_stalled(pb_tctx_t t) {
+    (void)t;
+    return picoboot_vendor_is_endpoint_stalled(p_itf.rx_stream.ep_addr) ||
+           picoboot_vendor_is_endpoint_stalled(p_itf.tx_stream.ep_addr);
+}
+
+// A closed interface has no endpoints to halt or release, and its queues are
+// all there is to clear.
+static void tusb_set_stalled(pb_tctx_t t, bool stalled) {
+    (void)t;
+    uint8_t ep_out = p_itf.rx_stream.ep_addr;
+    uint8_t ep_in  = p_itf.tx_stream.ep_addr;
+    if (ep_out == 0 || ep_in == 0) {
+        tu_edpt_stream_clear(&p_itf.rx_stream);
+        tu_edpt_stream_clear(&p_itf.tx_stream);
+        return;
+    }
+    if (stalled) {
+        picoboot_vendor_stall_endpoint(ep_out);
+        picoboot_vendor_stall_endpoint(ep_in);
+    } else {
+        picoboot_vendor_unstall_endpoint(ep_out, true);
+        picoboot_vendor_unstall_endpoint(ep_in, false);
+    }
+}
+
+static const picoboot_transport_t k_tinyusb_transport = {
+    .rx_available    = tusb_rx_available,
+    .rx_read         = tusb_rx_read,
+    .rx_clear        = tusb_rx_clear,
+    .phase           = tusb_phase,
+    .tx_available    = tusb_tx_available,
+    .tx_write        = tusb_tx_write,
+    .tx_flush        = tusb_tx_flush,
+    .tx_clear        = tusb_tx_clear,
+    .tx_pending      = tusb_tx_pending,
+    .send_ack        = tusb_send_ack,
+    .is_stalled      = tusb_is_stalled,
+    .set_stalled     = tusb_set_stalled,
+};
+
+const picoboot_transport_t *const picoboot_tinyusb = &k_tinyusb_transport;
+
+uint8_t picoboot_tinyusb_ep_out(void) {
+    return p_itf.rx_stream.ep_addr;
+}
+
+uint8_t picoboot_tinyusb_ep_in(void) {
+    return p_itf.tx_stream.ep_addr;
 }
 
 //
@@ -259,6 +426,10 @@ bool vendord_deinit(void) {
     return true;
 }
 
+// A bus reset, a detach and a change of configuration all end whatever the
+// host was doing, and a host that has gone can't send INTERFACE_RESET.  So the
+// application is asked to reset the instance, which also releases the lock
+// across instances.
 void vendord_reset(uint8_t rhport) {
     (void)rhport;
 
@@ -268,6 +439,8 @@ void vendord_reset(uint8_t rhport) {
     tu_edpt_stream_close(&p_itf.rx_stream);
     tu_edpt_stream_clear(&p_itf.tx_stream);
     tu_edpt_stream_close(&p_itf.tx_stream);
+
+    app_picoboot_reset_cb();
 }
 
 uint16_t vendord_open(
@@ -336,27 +509,5 @@ bool vendord_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
         // special meaning in the protocol.
     }
 
-    return true;
-}
-
-// The single byte is deliberate.  picoboot_vendor_send_zlp in
-// picobootx_vendor.h explains why the acknowledgement is a one-byte packet
-// rather than one of no bytes, and why a host cannot tell the difference.
-//
-// The write and the flush are checked separately because each can be refused on
-// its own: the write when the transmit FIFO has no room, and the flush when the
-// endpoint is already claimed by a transfer that has not completed.
-bool picoboot_vendor_send_zlp(void) {
-    uint8_t buf[1] = {0};
-    uint8_t sent = picoboot_vendor_write(buf, 1);
-    if (sent != 1) {
-        LOG("Failed to send ZLP: sent %u bytes", sent);
-        return false;
-    }
-    sent = picoboot_vendor_write_flush();
-    if (sent != 1) {
-        LOG("Failed to flush ZLP: sent %u bytes", sent);
-        return false;
-    }
     return true;
 }

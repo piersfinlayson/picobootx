@@ -48,10 +48,11 @@ Allocate a vendor interface with two bulk endpoints, build a `PicobootClass`
 over them, and run its task alongside the USB device's:
 
 ```ignore
+let shared = Shared::new(Some(&mut flash_page));
 let mut picoboot = PicobootClass::new(
     Rp2350,
     NoCustom,
-    Some(&mut flash_page),
+    Some(&shared),
     Endpoints { out: 0x01, r#in: 0x81 },
     64,
     Rp2350EndpointControl,
@@ -82,7 +83,7 @@ It changes nothing.  A device answers it over a control request, a log or a
 light — a control request being the useful one, since it is answerable while
 the bulk endpoints are halted, which is when the answer is wanted.
 
-## Three things worth knowing
+## Things worth knowing
 
 **Both halves run on one executor.** The control handler and the driver task
 each need the protocol and the queues, and they take turns through a
@@ -109,3 +110,9 @@ device-to-host endpoint, which is what the RP2350 boot ROM does with the same
 request.  It undoes the arming rather than resetting anything: arming a packet
 advances the recorded data toggle, and a host that never saw that packet is
 still waiting for its number.
+
+**A command sent mid reply is NAKed.** embassy-rp arms the next host-to-device
+buffer as soon as a read completes, so not reading the endpoint leaves the
+controller free to accept the host's next packet.  While the device owes the
+host data or is running a command, `EndpointControl::set_nak` makes the
+endpoint NAK instead, as the RP2350 boot ROM does.

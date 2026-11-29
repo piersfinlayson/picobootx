@@ -2,100 +2,95 @@
 //
 // MIT License
 
-//! `Transport` over the `picoboot_vendor_*` API.
+//! `Transport` over a C `picoboot_transport_t`.
 //!
-//! Stateless: the C side owns the FIFOs and the endpoints, so this carries only
-//! the two addresses, which is what its stall calls take.
+//! Stateless: the C side owns the queues and the endpoints, so this holds only
+//! the context the C table is called with.
 
 use core::ffi::c_void;
 
-use picobootx::{Direction, Transport};
+use picobootx::{Phase, Transport};
 
-use crate::cabi::{
-    picoboot_vendor_available, picoboot_vendor_is_endpoint_stalled, picoboot_vendor_read,
-    picoboot_vendor_read_clear, picoboot_vendor_read_pause, picoboot_vendor_read_resume,
-    picoboot_vendor_send_zlp, picoboot_vendor_stall_endpoint, picoboot_vendor_unstall_endpoint,
-    picoboot_vendor_write, picoboot_vendor_write_available, picoboot_vendor_write_clear,
-    picoboot_vendor_write_flush, picoboot_vendor_write_pending,
-};
+use crate::cabi::{CTctx, CTransport};
 
-pub struct VendorTransport {
-    ep_out: u8,
-    ep_in: u8,
+pub struct CTransportRef {
+    t: CTctx,
 }
 
-impl VendorTransport {
-    pub fn new(ep_out: u8, ep_in: u8) -> Self {
-        Self { ep_out, ep_in }
+impl CTransportRef {
+    pub fn new(t: CTctx) -> Self {
+        Self { t }
     }
 
-    fn addr(&self, dir: Direction) -> u8 {
-        match dir {
-            Direction::Out => self.ep_out,
-            Direction::In => self.ep_in,
-        }
+    fn table(&self) -> &CTransport {
+        // picobootx.h requires the first word of the context to hold the
+        // table's address, and the table to outlive the state block.
+        unsafe { &**self.t }
     }
 }
 
-impl Transport for VendorTransport {
-    // CFG_TUD_PICOBOOT_TX_BUFSIZE, the size the C driver gives the transmit FIFO.
-    // The C library asserts its own defaults against the same number.
+// Every function picobootx.h requires is present, so each is called through
+// unwrap rather than checked.  send_ack and the stall pair may be absent, and
+// the library checks acks and halts before calling either.
+impl Transport for CTransportRef {
+    // Both of the suite's transports, like the C driver, queue at most this.
     const TX_CAPACITY: usize = 64;
 
     fn rx_available(&self) -> u32 {
-        unsafe { picoboot_vendor_available() }
+        unsafe { self.table().rx_available.unwrap()(self.t) }
     }
 
     fn rx_read(&mut self, buf: &mut [u8]) -> u32 {
-        unsafe { picoboot_vendor_read(buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) }
+        let f = self.table().rx_read.unwrap();
+        unsafe { f(self.t, buf.as_mut_ptr().cast::<c_void>(), buf.len() as u32) }
     }
 
     fn rx_clear(&mut self) {
-        unsafe { picoboot_vendor_read_clear() };
+        unsafe { self.table().rx_clear.unwrap()(self.t) };
     }
 
     fn tx_available(&self) -> u32 {
-        unsafe { picoboot_vendor_write_available() }
+        unsafe { self.table().tx_available.unwrap()(self.t) }
     }
 
     fn tx_write(&mut self, buf: &[u8]) -> u32 {
-        unsafe { picoboot_vendor_write(buf.as_ptr().cast::<c_void>(), buf.len() as u32) }
+        let f = self.table().tx_write.unwrap();
+        unsafe { f(self.t, buf.as_ptr().cast::<c_void>(), buf.len() as u32) }
     }
 
     fn tx_flush(&mut self) {
-        unsafe { picoboot_vendor_write_flush() };
+        unsafe { self.table().tx_flush.unwrap()(self.t) };
     }
 
     fn tx_clear(&mut self) {
-        unsafe { picoboot_vendor_write_clear() };
-    }
-
-    fn send_ack(&mut self) -> bool {
-        unsafe { picoboot_vendor_send_zlp() }
-    }
-
-    fn is_stalled(&self, dir: Direction) -> bool {
-        unsafe { picoboot_vendor_is_endpoint_stalled(self.addr(dir)) }
+        unsafe { self.table().tx_clear.unwrap()(self.t) };
     }
 
     fn tx_pending(&self) -> bool {
-        unsafe { picoboot_vendor_write_pending() }
+        unsafe { self.table().tx_pending.unwrap()(self.t) }
     }
 
-    fn set_rx_paused(&mut self, paused: bool) {
-        if paused {
-            unsafe { picoboot_vendor_read_pause() };
-        } else {
-            unsafe { picoboot_vendor_read_resume() };
-        }
+    fn acks(&self) -> bool {
+        self.table().send_ack.is_some()
     }
 
-    fn set_stalled(&mut self, dir: Direction, stalled: bool) {
-        let ep = self.addr(dir);
-        if stalled {
-            unsafe { picoboot_vendor_stall_endpoint(ep) };
-        } else {
-            unsafe { picoboot_vendor_unstall_endpoint(ep) };
-        }
+    fn send_ack(&mut self) -> bool {
+        unsafe { self.table().send_ack.unwrap()(self.t) }
+    }
+
+    fn halts(&self) -> bool {
+        self.table().set_stalled.is_some()
+    }
+
+    fn is_stalled(&self) -> bool {
+        unsafe { self.table().is_stalled.unwrap()(self.t) }
+    }
+
+    fn set_stalled(&mut self, stalled: bool) {
+        unsafe { self.table().set_stalled.unwrap()(self.t, stalled) };
+    }
+
+    fn phase(&mut self, phase: Phase) {
+        unsafe { self.table().phase.unwrap()(self.t, phase as u8) };
     }
 }

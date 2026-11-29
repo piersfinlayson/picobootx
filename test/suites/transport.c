@@ -5,7 +5,7 @@
 // What picobootx does when the transport underneath it does not do what it was
 // asked.
 //
-// picoboot_vendor_* is an interface picobootx offers and an integrator
+// picoboot_transport_t is an interface picobootx offers and an integrator
 // implements.  The library therefore cannot assume the transport accepts
 // everything it is handed, or hands back everything it said it had, and every
 // place it checks is a place a host would otherwise see as a pipe that had gone
@@ -118,7 +118,7 @@ static void scenario_a_short_read_of_a_command_stalls(void) {
     // Clearing the halt discards the half-command with it, and the same command
     // then runs, so what stalled was the short read.
     pbt_recover();
-    PBT_CHECK_EQ(picoboot_vendor_available(), 0u);
+    PBT_CHECK_EQ(picoboot_tinyusb->rx_available(&picoboot_tinyusb), 0u);
     picoboot_cmd_t again = pbt_cmd(PB_CMD_READ, 0x08u, 16u);
     pbt_args_addr_size(&again, RP2350_SRAM_BASE, 16u);
     PBT_CHECK_STATUS(pbt_run_cmd(&again), PB_STATUS_OK);
@@ -153,7 +153,7 @@ static void scenario_a_read_that_returns_nothing_is_retried(void) {
     PBT_CHECK_EQ(pbt_count("short_read"), 1);
     PBT_CHECK_EQ(pbt_count("op_write"), 0);
     PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_DATA_OUT);
-    PBT_CHECK_EQ(picoboot_vendor_available(), sizeof(data));
+    PBT_CHECK_EQ(picoboot_tinyusb->rx_available(&picoboot_tinyusb), sizeof(data));
     PBT_CHECK(!pbt_ep_stalled(PBT_EP_OUT));
 
     // Asked again, the transport answers and the transfer finishes with all of

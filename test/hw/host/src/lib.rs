@@ -24,6 +24,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use futures_core::Stream;
 use nusb::transfer::ControlType::Vendor;
 use nusb::transfer::{Buffer, Bulk, ControlIn, ControlOut, In, Out, Recipient};
 use nusb::{Device, Endpoint, Interface, MaybeFuture};
@@ -36,7 +37,8 @@ use picobootx::wire::{CMD_LEN, MAGIC};
 /// somebody has in the bootloader, and from each other.
 ///
 /// Matching on one is what stops this tool touching a board that is not the one
-/// under test.  A stock part in BOOTSEL, or a One ROM, answers to neither.
+/// under test.  A stock part in BOOTSEL, or any other picoboot device, answers
+/// to neither.
 pub const VID: u16 = 0x2e8a;
 pub const PID: u16 = 0x000f;
 
@@ -186,6 +188,22 @@ pub const DIAG_LEN: u16 = 8;
 /// device's to nominate and this is how it says which one.
 pub const REQUEST_SCRATCH: u8 = 0x47;
 pub const SCRATCH_REPLY_LEN: u16 = 16;
+
+/// Abort the command in progress with picoboot's abort, which fails a command
+/// waiting on the host for data by halting both bulk endpoints with
+/// UNKNOWN_ERROR.  It has a value as well, so a stray request cannot abort
+/// a command.
+pub const REQUEST_FAIL: u8 = 0x48;
+pub const REQUEST_FAIL_VALUE: u16 = 0xfa11;
+
+/// Read the bulk endpoints' buffer control words, IN then OUT.
+pub const REQUEST_BUF_CTRL: u8 = 0x49;
+pub const BUF_CTRL_LEN: u16 = 8;
+
+/// In a buffer control word, set where the controller is to take or send the
+/// buffer, and set where the buffer is armed with DATA1 rather than DATA0.
+pub const BUF_CTRL_AVAILABLE: u32 = 1 << 10;
+pub const BUF_CTRL_DATA1: u32 = 1 << 13;
 
 /// Where the device will let a host work, in memory and in flash.
 #[derive(Clone, Copy, Debug)]
@@ -343,6 +361,7 @@ pub struct Board {
     /// What the device enumerated with, which on this part is its chip
     /// identifier.  `None` where it declares no serial number.
     pub serial: Option<String>,
+    id: nusb::DeviceId,
     ep_out: Endpoint<Bulk, Out>,
     ep_in: Endpoint<Bulk, In>,
 }
@@ -374,6 +393,7 @@ impl Board {
         };
 
         let serial = info.serial_number().map(str::to_owned);
+        let id = info.id();
 
         let mut device = info
             .open()
@@ -399,9 +419,16 @@ impl Board {
             interface,
             firmware,
             serial,
+            id,
             ep_out,
             ep_in,
         })
+    }
+
+    /// Start watching for this board to leave the bus.
+    pub fn watch_departure(&self) -> Result<Departure, String> {
+        let watch = nusb::watch_devices().map_err(|e| format!("cannot watch the bus: {e}"))?;
+        Ok(Departure { watch, id: self.id })
     }
 
     /// Give up the interface and the endpoints, keeping the device.
@@ -579,8 +606,8 @@ impl Board {
         self.drain();
         self.interface_reset().await?;
 
-        // The tinyusb device reports nothing, so a run against it has the
-        // clearing and the reset and not the confirmation that they worked.
+        // A device that doesn't report diagnostics has the clearing and the
+        // reset and not the confirmation that they worked.
         if !self.firmware.serves_diagnostics() {
             return Ok(());
         }
@@ -672,6 +699,36 @@ impl Board {
             rx: u16::from_le_bytes([d[4], d[5]]),
             tx: u16::from_le_bytes([d[6], d[7]]),
         })
+    }
+
+    /// Have the device abort the command in progress.
+    pub async fn fail_command(&self) -> Result<(), String> {
+        self.control_out(REQUEST_FAIL, REQUEST_FAIL_VALUE).await
+    }
+
+    /// The bulk endpoints' buffer control words, IN then OUT.
+    pub async fn buf_ctrl(&self) -> Result<(u32, u32), String> {
+        let b = self
+            .device
+            .control_in(
+                ControlIn {
+                    control_type: Vendor,
+                    recipient: Recipient::Interface,
+                    request: REQUEST_BUF_CTRL,
+                    value: 0,
+                    index: INTERFACE as u16,
+                    length: BUF_CTRL_LEN,
+                },
+                TIMEOUT,
+            )
+            .await
+            .map_err(|e| format!("reading the buffer control words failed: {e}"))?;
+
+        if b.len() < BUF_CTRL_LEN as usize {
+            return Err(format!("the device answered {} bytes", b.len()));
+        }
+        let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        Ok((word(0), word(4)))
     }
 
     /// Where the device will let a host work.
@@ -928,21 +985,40 @@ pub fn present(want: Firmware) -> bool {
         .unwrap_or(false)
 }
 
-/// Wait for the board to leave the bus, which is how a reboot is seen from
-/// here.  Returns how long it took to see it go.
+/// A watch on the bus for one board leaving it, which is how a reboot is seen
+/// from here.
 ///
-/// How long a device is away is a property of how fast its firmware gets back
-/// on the bus, not of the reboot: measured on one board, the embassy firmware
-/// is absent for a fifth of a second and the tinyusb one for seven
-/// milliseconds.  So this polls every millisecond rather than on the fifty the
-/// other waits settle for, which would see the first and miss the second and
-/// call a device that rebooted correctly a device that never rebooted.
-pub async fn wait_gone(want: Firmware, within: Duration) -> Result<Duration, String> {
-    let start = std::time::Instant::now();
-    if wait_every(POLL, within, || !present(want)).await {
-        Ok(start.elapsed())
-    } else {
-        Err(format!("it was still on the bus after {within:?}"))
+/// Started before the request that makes the board leave, and ended by the
+/// operating system reporting that board gone, so a short absence isn't
+/// missed.  Polling the device list can miss one: on Linux a list made while
+/// the kernel removes the board blocks until the board is back.  On Linux the
+/// watch hears udev's events, so udevd has to be running.
+pub struct Departure {
+    watch: nusb::hotplug::HotplugWatch,
+    id: nusb::DeviceId,
+}
+
+impl Departure {
+    /// Wait for the board to leave the bus.  Returns how long it took to see
+    /// it go.
+    pub async fn wait(mut self, within: Duration) -> Result<Duration, String> {
+        let start = std::time::Instant::now();
+        let gone = async {
+            loop {
+                let event =
+                    std::future::poll_fn(|cx| std::pin::Pin::new(&mut self.watch).poll_next(cx))
+                        .await;
+                if let Some(nusb::hotplug::HotplugEvent::Disconnected(id)) = event
+                    && id == self.id
+                {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(within, gone)
+            .await
+            .map(|()| start.elapsed())
+            .map_err(|_| format!("it was still on the bus after {within:?}"))
     }
 }
 
@@ -967,17 +1043,10 @@ pub async fn wait_back(want: Firmware, within: Duration) -> Result<Board, String
     Err(format!("it came back but would not open: {last}"))
 }
 
-/// How often a wait that is only watching for the board to come back looks.
+/// How often a wait for the board to come back looks.
 const SETTLE: Duration = Duration::from_millis(50);
 
-/// How often a wait that has to catch a short outage looks.
-const POLL: Duration = Duration::from_millis(1);
-
-async fn wait_until(within: Duration, done: impl FnMut() -> bool) -> bool {
-    wait_every(SETTLE, within, done).await
-}
-
-async fn wait_every(interval: Duration, within: Duration, mut done: impl FnMut() -> bool) -> bool {
+async fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = std::time::Instant::now() + within;
     loop {
         if done() {
@@ -986,7 +1055,7 @@ async fn wait_every(interval: Duration, within: Duration, mut done: impl FnMut()
         if std::time::Instant::now() >= deadline {
             return false;
         }
-        tokio::time::sleep(interval).await;
+        tokio::time::sleep(SETTLE).await;
     }
 }
 

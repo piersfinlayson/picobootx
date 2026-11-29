@@ -16,11 +16,11 @@ a device.
 ## The three parts
 
 - **`device-embassy/`** — the Rust firmware.  picobootx-embassy over `Rp2350`
-  and no custom commands, plus three vendor control requests of its own.  It
+  and no custom commands, plus five vendor control requests of its own.  It
   presents as `2e8a:000f`, product string `RP2350 picobootx hwtest embassy`.
 - **`device-tinyusb/`** — the C firmware.  `src/picobootx.c` and the RP2350
   defaults over tinyusb, the same arrangement as
-  [examples/tinyusb](../../examples/tinyusb), plus two of the same vendor
+  [examples/tinyusb](../../examples/tinyusb), plus the same five vendor
   requests.  Product string `RP2350 picobootx hwtest tinyusb`.
 - **`host/`** — three binaries, driving either firmware.  `picobootx-hw-test`
   runs the checks, `picobootx-hw-bootsel` puts the board back in BOOTSEL, and
@@ -80,6 +80,9 @@ Then:
 
     test/hw/host/target/release/picobootx-hw-test
 
+On Linux the `reboot` group requires udevd to be running, since it watches
+udev's events for the board leaving the bus.
+
 Checks are grouped, and a group name runs the groups whose name contains it,
 the way `FILTER=` does in the conformance suite:
 
@@ -109,6 +112,17 @@ board is asked for one address, the reply is left uncollected, `INTERFACE
 RESET` is sent, and a different address is asked for.  The answer has to be the
 second address's.  The RP2350 boot ROM takes the packet back on the same
 request, and this is that claim asked of picobootx.
+
+**`halt-armed`** — a command aborted part way through its data phase, with a
+buffer still armed on the endpoint it was using: a READ with a reply packet the
+host hasn't taken, and a WRITE with room for data the host hasn't sent.  The
+device halts both endpoints, and the host recovers either with `INTERFACE RESET`
+alone or by clearing the halts first.  Either way the first read and write after
+recovery have to be served.  Arming a buffer moves the endpoint's data toggle,
+so a halt that drops the buffer without moving it back leaves a host that sent
+only `INTERFACE RESET` a packet out of step.  Each case runs twice, the second
+time with both toggles moved on by one, since a device that sets a toggle to a
+fixed value passes whenever the host's happens to have it.
 
 **`multi-packet`** — transfers longer than the 64 bytes a full-speed bulk
 endpoint carries.  A packet is where a USB device's bookkeeping lives, so every

@@ -6,24 +6,9 @@
 //
 // Either use these or write your own using these as a starting point.
 
+#include <string.h>
 #include "picobootx_private.h"
 #include "picobootx_impl.h"
-#include "picobootx_vendor.h"
-
-// picoboot_default_get_info produces a system information answer whole, in one
-// call, so the room the library can offer it has to reach the longest such
-// answer.  That room is bounded by the transmit FIFO, and a FIFO too small for
-// the answer never offers enough.  The default declines every call, the
-// transfer makes no progress, and the host waits on a reply that never comes.
-//
-// Failing the build says so where an integrator sizing the FIFO down would
-// otherwise meet it on the wire.  An integrator who needs a smaller FIFO than
-// this writes get_info themselves and serves the answer in pieces — see
-// picoboot_default_get_info in picobootx_impl.h.
-_Static_assert(CFG_TUD_PICOBOOT_TX_BUFSIZE >= PICOBOOT_SYS_INFO_MAX_BYTES,
-               "CFG_TUD_PICOBOOT_TX_BUFSIZE cannot hold the longest system "
-               "information answer, which picoboot_default_get_info produces "
-               "in a single call");
 
 // The pump's own buffer caps the room too, so an answer larger than it holds
 // would never be offered enough however large the transmit FIFO is.

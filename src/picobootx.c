@@ -3,9 +3,7 @@
 // MIT License
 
 #include <string.h>
-#include "tusb.h"
 #include "picobootx_private.h"
-#include "picobootx_vendor.h"
 
 // picobootx's states as strings for logging
 const char * const pb_state_to_str[] = {
@@ -15,26 +13,40 @@ const char * const pb_state_to_str[] = {
     "CUSTOM_IN",
     "AWAIT_ZLP",
     "AWAIT_ACK",
-    "STALLED"
+    "STALLED",
+    "ERASE"
 };
 
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-#define USB_DPRAM_BASE      0x50100000u
-#define EP3_OUT_BUF_CTRL    (*(volatile uint32_t *)(USB_DPRAM_BASE + 0x80 + (3 * 8) + 4))
-#define EP83_IN_BUF_CTRL    (*(volatile uint32_t *)(USB_DPRAM_BASE + 0x80 + (4 * 8)))
-#define USB_BUFF_STATUS     (*(volatile uint32_t *)(0x50110058u))
+static inline const picoboot_transport_t *pb_t(const pb_state_block_t *s) {
+    return *s->transport;
+}
 
-// Key bits in BUF_CTRL
-#define BUF_CTRL_AVAIL      (1u << 10)
-#define BUF_CTRL_STALL      (1u << 11)
-#define BUF_CTRL_FULL       (1u << 15)
+static inline uint8_t *pb_flash_write_buf(const pb_state_block_t *s) {
+    return s->shared ? s->shared->flash_write_buf : NULL;
+}
+
+static pb_phase_t pb_phase_of(pb_state_t state) {
+    switch (state) {
+        case PB_STATE_DATA_IN:
+        case PB_STATE_CUSTOM_IN:
+            return PB_PHASE_IN;
+        case PB_STATE_DATA_OUT:
+        case PB_STATE_AWAIT_ACK:
+            return PB_PHASE_OUT;
+        case PB_STATE_ERASE:
+            return PB_PHASE_CLOSED;
+        default:
+            return PB_PHASE_COMMAND;
+    }
+}
 
 static void pb_set_state(pb_state_block_t *s, pb_state_t new_state) {
     DEBUG("STATE: %s -> %s", pb_state_to_str[s->state], pb_state_to_str[new_state]);
-    s->state = new_state;
+    s->state = (uint8_t)new_state;
 
     // A state that owes the host packets takes nothing from it.  What the host
     // sends before it has collected them belongs to no command, and serving it
@@ -42,33 +54,20 @@ static void pb_set_state(pb_state_block_t *s, pb_state_t new_state) {
     // host here (datasheet 5.6.5.1).
     if (new_state == PB_STATE_DATA_IN || new_state == PB_STATE_CUSTOM_IN) {
         s->data_in_filled = false;
-        picoboot_vendor_read_pause();
-    } else {
-        picoboot_vendor_read_resume();
     }
-#if 0
-    DEBUG("bc3=0x%08lx a=%u s=%u f=%u bs=0x%08lx",
-        EP3_OUT_BUF_CTRL,
-        (EP3_OUT_BUF_CTRL & BUF_CTRL_AVAIL) ? 1 : 0,
-        (EP3_OUT_BUF_CTRL & BUF_CTRL_STALL) ? 1 : 0,
-        (EP3_OUT_BUF_CTRL & BUF_CTRL_FULL)  ? 1 : 0,
-        USB_BUFF_STATUS);
-    DEBUG("bc84=0x%08lx a=%u s=%u f=%u bs=0x%08lx",
-        EP83_IN_BUF_CTRL,
-        (EP83_IN_BUF_CTRL & BUF_CTRL_AVAIL) ? 1 : 0,
-        (EP83_IN_BUF_CTRL & BUF_CTRL_STALL) ? 1 : 0,
-        (EP83_IN_BUF_CTRL & BUF_CTRL_FULL)  ? 1 : 0,
-        USB_BUFF_STATUS);
-        for (volatile int ii = 0; ii < 1000000; ii++);
-#endif
+    pb_t(s)->phase(s->transport, pb_phase_of(new_state));
 }
 
 void pb_set_status(pb_state_block_t *s, pb_status_t code, bool in_progress) {
-    s->status.token       = s->token;
     s->status.status_code = (uint32_t)code;
-    s->status.cmd_id      = s->cmd_id;
     s->status.in_progress = in_progress ? 1u : 0u;
     memset(s->status.reserved, 0, sizeof(s->status.reserved));
+
+    // The lock is for the command in progress, so it goes when that does.
+    if (!in_progress && s->holds_lock) {
+        s->holds_lock       = false;
+        s->shared->busy     = false;
+    }
 }
 
 // Adopt a command as the one the device is working on.
@@ -83,8 +82,8 @@ void pb_set_status(pb_state_block_t *s, pb_status_t code, bool in_progress) {
 // Every place that takes a command off the wire goes through here, so the
 // status block cannot be left naming a command the device has moved on from.
 static void pb_begin_cmd(pb_state_block_t *s, const picoboot_cmd_t *cmd) {
-    s->token  = cmd->token;
-    s->cmd_id = cmd->cmd_id;
+    s->status.token  = cmd->token;
+    s->status.cmd_id = cmd->cmd_id;
     pb_set_status(s, PB_STATUS_OK, true);
 }
 
@@ -95,21 +94,46 @@ void pb_stall(pb_state_block_t *s, pb_status_t code) {
     // condition is set if a command failed (set GET_COMMAND_STATUS, RP2350
     // datasheet 5.6.5.2).
     // The RP2350 bootrom concurs, and sets in_progress to false.
-    ERR("STALL: cmd_id=0x%02x status=%u", s->cmd_id, code);
+    //
+    // A transport that doesn't halt reports the failure in the status alone.
+    // Both queues are discarded, as a halt discards them, and the next command
+    // is taken.
+    ERR("STALL: cmd_id=0x%02x status=%u", s->status.cmd_id, code);
     pb_set_status(s, code, false);
-    picoboot_vendor_stall_endpoint(s->ep_out);
-    picoboot_vendor_stall_endpoint(s->ep_in);
-    s->status.in_progress = false;
-    pb_set_state(s, PB_STATE_STALLED);
+    const picoboot_transport_t *t = pb_t(s);
+    if (t->set_stalled) {
+        t->set_stalled(s->transport, true);
+        pb_set_state(s, PB_STATE_STALLED);
+    } else {
+        t->rx_clear(s->transport);
+        t->tx_clear(s->transport);
+        pb_set_state(s, PB_STATE_IDLE);
+    }
 }
 
 void pb_send_zlp(pb_state_block_t *s) {
     pb_set_status(s, PB_STATUS_OK, false);
+    if (!pb_t(s)->send_ack) {
+        pb_set_state(s, PB_STATE_IDLE);
+        return;
+    }
     pb_set_state(s, PB_STATE_AWAIT_ZLP);
-    if (!picoboot_vendor_send_zlp()) {
-        ERR("pb_send_zlp: picoboot_vendor_send_zlp failed");
+    if (!pb_t(s)->send_ack(s->transport)) {
+        ERR("pb_send_zlp: send_ack failed");
         pb_stall(s, PB_STATUS_UNKNOWN_ERROR);
         return;
+    }
+}
+
+// The host has every byte of an IN transfer.  Over a transport that
+// acknowledges, the command completes when the host's acknowledgement arrives.
+// Over one that doesn't, it completes now.
+static void pb_data_in_sent(pb_state_block_t *s) {
+    if (pb_t(s)->send_ack) {
+        pb_set_state(s, PB_STATE_AWAIT_ACK);
+    } else {
+        pb_set_status(s, PB_STATUS_OK, false);
+        pb_set_state(s, PB_STATE_IDLE);
     }
 }
 
@@ -471,7 +495,7 @@ static pb_status_t pb_write_prepare(
         return st;
     }
     if (is_flash) {
-        if (!s->flash_write_buf || !s->ops->flash_page_write) {
+        if (!pb_flash_write_buf(s) || !s->ops->flash_page_write) {
             return PB_STATUS_NOT_PERMITTED;
         }
     } else {
@@ -498,13 +522,14 @@ static pb_status_t pb_write_consume(
     *done = false;
 
     if (w->is_flash) {
+        uint8_t *page = pb_flash_write_buf(s);
         const uint8_t *src = buf;
         uint32_t remaining = len;
 
         while (remaining > 0u) {
             uint32_t space = 256u - w->page_offset;
             uint32_t chunk = remaining < space ? remaining : space;
-            memcpy(s->flash_write_buf + w->page_offset, src, chunk);
+            memcpy(page + w->page_offset, src, chunk);
             w->page_offset += (uint16_t)chunk;
             src            += chunk;
             remaining      -= chunk;
@@ -516,11 +541,11 @@ static pb_status_t pb_write_consume(
             if (page_full || all_done) {
                 // Zero-pad partial final page before writing
                 if (w->page_offset < 256u) {
-                    memset(s->flash_write_buf + w->page_offset, 0,
+                    memset(page + w->page_offset, 0,
                            256u - w->page_offset);
                 }
                 pb_status_t st = s->ops->flash_page_write(
-                    w->addr, s->flash_write_buf, ctx);
+                    w->addr, page, ctx);
                 if (st != PB_STATUS_OK) {
                     return st;
                 }
@@ -637,7 +662,7 @@ static void pb_handle_action_sync(pb_state_block_t *s, const picoboot_cmd_t *cmd
 }
 
 static void pb_handle_action_async(pb_state_block_t *s, const picoboot_cmd_t *cmd) {
-    pb_status_t st = PB_STATUS_OK;
+    pb_status_t st;
 
     // Unreachable default, for the same reason as pb_handle_action_sync's:
     // FLASH_ERASE is the only PB_CAT_ACTION_ASYNC row in the table.
@@ -648,7 +673,6 @@ static void pb_handle_action_async(pb_state_block_t *s, const picoboot_cmd_t *cm
                 return;
             }
 
-            LOG("Note FLASH_ERASE may need to be made properly async to avoid stalling USB");
             DEBUG("f erase: addr=0x%08x size=%u",
                 ((const pb_addr_size_args_t *)cmd->args)->addr,
                 ((const pb_addr_size_args_t *)cmd->args)->size);
@@ -658,20 +682,23 @@ static void pb_handle_action_async(pb_state_block_t *s, const picoboot_cmd_t *cm
                 pb_stall(s, st);
                 return;
             }
-            st = s->ops->flash_erase((const pb_addr_size_args_t *)cmd->args, s->ctx);
-            break;
+
+            // Erased a block per task pass, so the transport is served between
+            // blocks and a host can read the status of an erase in progress.
+            s->xfer.erase.addr      = ((const pb_addr_size_args_t *)cmd->args)->addr;
+            s->xfer.erase.remaining = ((const pb_addr_size_args_t *)cmd->args)->size;
+            if (s->xfer.erase.remaining == 0u) {
+                pb_send_zlp(s);
+            } else {
+                pb_set_state(s, PB_STATE_ERASE);
+            }
+            return;
         // LCOV_UNREACHABLE_START
         default:
             pb_stall(s, PB_STATUS_UNKNOWN_CMD);
             return;
         // LCOV_UNREACHABLE_STOP
     }
-
-    if (st != PB_STATUS_OK) {
-        pb_stall(s, st);
-        return;
-    }
-    pb_send_zlp(s);
 }
 
 static void pb_handle_data_in(pb_state_block_t *s, const picoboot_cmd_t *cmd) {
@@ -714,16 +741,16 @@ static void pb_handle_data_out(pb_state_block_t *s, const picoboot_cmd_t *cmd) {
 }
 
 static void pb_task_data_out(pb_state_block_t *s) {
-    const pb_cmd_table_entry_t *entry = pb_find_cmd(s->cmd_id);
+    const pb_cmd_table_entry_t *entry = pb_find_cmd(s->status.cmd_id);
     if (entry && entry->consume) {
         uint8_t  buf[64];
-        uint32_t available = picoboot_vendor_available();
+        uint32_t available = pb_t(s)->rx_available(s->transport);
         if (available == 0u) {
             return;
         }
 
         uint32_t chunk = available < sizeof(buf) ? available : sizeof(buf);
-        uint32_t n = picoboot_vendor_read(buf, chunk);
+        uint32_t n = pb_t(s)->rx_read(s->transport, buf, chunk);
         if (n == 0u) {
             return;
         }
@@ -744,7 +771,7 @@ static void pb_task_data_out(pb_state_block_t *s) {
         // that its row carries a consume function, and cmd_id changes only when
         // the next command arrives in PB_STATE_IDLE.
         // LCOV_UNREACHABLE_START
-        ERR("pb_task_data_out: no consume fn for cmd 0x%02x", s->cmd_id);
+        ERR("pb_task_data_out: no consume fn for cmd 0x%02x", s->status.cmd_id);
         pb_stall(s, PB_STATUS_UNKNOWN_ERROR);
         // LCOV_UNREACHABLE_STOP
     }
@@ -828,6 +855,36 @@ static void pb_dispatch_cmd(pb_state_block_t *s, const picoboot_cmd_t *cmd) {
     }
 }
 
+// One block of a FLASH_ERASE: a 64 KB block where the next address is aligned
+// to one and the range covers it, otherwise what is left of the 4 KB sector the
+// address is in.  That is how the boot ROM's range erase divides a range.
+static void pb_task_erase(pb_state_block_t *s) {
+    pb_erase_t *e = &s->xfer.erase;
+
+    uint32_t size;
+    if ((e->addr % FLASH_BLOCK_SIZE) == 0u && e->remaining >= FLASH_BLOCK_SIZE) {
+        size = FLASH_BLOCK_SIZE;
+    } else {
+        size = FLASH_SECTOR_SIZE - (e->addr % FLASH_SECTOR_SIZE);
+        if (size > e->remaining) {
+            size = e->remaining;
+        }
+    }
+
+    const pb_addr_size_args_t block = { .addr = e->addr, .size = size };
+    pb_status_t st = s->ops->flash_erase(&block, s->ctx);
+    if (st != PB_STATUS_OK) {
+        pb_stall(s, st);
+        return;
+    }
+
+    e->addr      += size;
+    e->remaining -= size;
+    if (e->remaining == 0u) {
+        pb_send_zlp(s);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Custom (alternative magic) command dispatch
 // ---------------------------------------------------------------------------
@@ -894,11 +951,12 @@ static void pb_dispatch_custom_cmd(pb_state_block_t *s, const picoboot_cmd_t *cm
 // ---------------------------------------------------------------------------
 
 static void pb_task_idle(pb_state_block_t *s) {
-    uint32_t avail = picoboot_vendor_available();
+    const picoboot_transport_t *t = pb_t(s);
+    uint32_t avail = t->rx_available(s->transport);
     if (avail < (uint32_t)PICOBOOT_CMD_LEN) {
         if (avail > 1u) {
             LOG("Partial packet received, ignoring: %u bytes", avail);
-            picoboot_vendor_read_clear();
+            t->rx_clear(s->transport);
         }
         // Note that 0/1 bytes are handled in all idle cases in _rx_cb()
         return;
@@ -907,14 +965,28 @@ static void pb_task_idle(pb_state_block_t *s) {
     // One command at a time, the way the RP2350 boot ROM takes them.  Emptying
     // the FIFO is what lets the endpoint arm again, so the close comes first
     // and the state this command lands in is what opens it.
-    picoboot_vendor_read_pause();
+    t->phase(s->transport, PB_PHASE_CLOSED);
 
     picoboot_cmd_t cmd;
-    uint32_t n = picoboot_vendor_read(&cmd, sizeof(cmd));
+    uint32_t n = t->rx_read(s->transport, &cmd, sizeof(cmd));
     if (n != PICOBOOT_CMD_LEN) {
         ERR("pb_task_idle: short read %u", n);
         pb_stall(s, PB_STATUS_UNKNOWN_ERROR);
         return;
+    }
+
+    // One command at a time across every instance sharing the block.  The
+    // command is still adopted, so the status this instance reports identifies
+    // it.
+    if (s->shared) {
+        if (s->shared->busy) {
+            pb_begin_cmd(s, &cmd);
+            LOG("pb_task_idle: another instance has a command in progress");
+            pb_stall(s, PB_STATUS_INVALID_STATE);
+            return;
+        }
+        s->shared->busy = true;
+        s->holds_lock   = true;
     }
 
     if (cmd.magic == PICOBOOT_MAGIC) {
@@ -947,18 +1019,19 @@ static void pb_pump_data_in(pb_state_block_t *s, pb_data_in_fill_fn fill) {
 
     // The fill is done and the wire is not.  The phase ends when the host has
     // the bytes rather than when the queue has them.
+    const picoboot_transport_t *t = pb_t(s);
     if (s->data_in_filled) {
-        picoboot_vendor_write_flush();
-        if (!picoboot_vendor_write_pending()) {
-            pb_set_state(s, PB_STATE_AWAIT_ACK);
+        t->tx_flush(s->transport);
+        if (!t->tx_pending(s->transport)) {
+            pb_data_in_sent(s);
         }
         return;
     }
 
     while (true) {
-        uint32_t space = picoboot_vendor_write_available();
+        uint32_t space = t->tx_available(s->transport);
         if (space == 0u) {
-            picoboot_vendor_write_flush();
+            t->tx_flush(s->transport);
             return;
         }
 
@@ -992,7 +1065,7 @@ static void pb_pump_data_in(pb_state_block_t *s, pb_data_in_fill_fn fill) {
         }
 
         if (bytes_written > 0u) {
-            uint32_t written = picoboot_vendor_write(buf, bytes_written);
+            uint32_t written = t->tx_write(s->transport, buf, bytes_written);
             if (written != bytes_written) {
                 ERR("pb_task_data_in: write short %u/%u", written, bytes_written);
                 pb_stall(s, PB_STATUS_UNKNOWN_ERROR);
@@ -1003,9 +1076,9 @@ static void pb_pump_data_in(pb_state_block_t *s, pb_data_in_fill_fn fill) {
 
         if (done) {
             s->data_in_filled = true;
-            picoboot_vendor_write_flush();
-            if (!picoboot_vendor_write_pending()) {
-                pb_set_state(s, PB_STATE_AWAIT_ACK);
+            t->tx_flush(s->transport);
+            if (!t->tx_pending(s->transport)) {
+                pb_data_in_sent(s);
             }
             return;
         }
@@ -1022,20 +1095,20 @@ static void pb_pump_data_in(pb_state_block_t *s, pb_data_in_fill_fn fill) {
                 pb_stall(s, PB_STATUS_BUFFER_TOO_SMALL);
                 return;
             }
-            picoboot_vendor_write_flush();
+            t->tx_flush(s->transport);
             return;
         }
     }
 }
 
 static void pb_task_data_in(pb_state_block_t *s) {
-    const pb_cmd_table_entry_t *entry = pb_find_cmd(s->cmd_id);
+    const pb_cmd_table_entry_t *entry = pb_find_cmd(s->status.cmd_id);
     // Unreachable: PB_STATE_DATA_IN is entered only by pb_handle_data_in, which
     // found a table row carrying a fill, and cmd_id is written only when a
     // command is taken off the wire in PB_STATE_IDLE.
     if (!entry || !entry->fill) {
         // LCOV_UNREACHABLE_START
-        ERR("pb_task_data_in: no fill fn for cmd 0x%02x", s->cmd_id);
+        ERR("pb_task_data_in: no fill fn for cmd 0x%02x", s->status.cmd_id);
         pb_stall(s, PB_STATUS_UNKNOWN_ERROR);
         return;
         // LCOV_UNREACHABLE_STOP
@@ -1063,7 +1136,7 @@ static void pb_task_custom_in(pb_state_block_t *s) {
     // state, and neither can change afterwards.
     if (!s->custom || !s->custom->fill) {
         // LCOV_UNREACHABLE_START
-        ERR("pb_task_custom_in: no fill fn for cmd 0x%02x", s->cmd_id);
+        ERR("pb_task_custom_in: no fill fn for cmd 0x%02x", s->status.cmd_id);
         pb_stall(s, PB_STATUS_UNKNOWN_ERROR);
         return;
         // LCOV_UNREACHABLE_STOP
@@ -1076,28 +1149,26 @@ static void pb_task_custom_in(pb_state_block_t *s) {
 // Public API
 // ---------------------------------------------------------------------------
 
+void picoboot_shared_init(pb_shared_t *shared, uint8_t *flash_write_buf) {
+    memset(shared, 0, sizeof(*shared));
+    shared->flash_write_buf = flash_write_buf;
+}
+
 void picoboot_init(pb_state_block_t            *state,
+                   pb_tctx_t                    transport,
+                   pb_shared_t                 *shared,
                    const picoboot_ops_t        *ops,
                    const picoboot_custom_ops_t *custom,
-                   uint8_t                     *flash_write_buf,
-                   uint8_t                      rhport,
-                   uint8_t                      ep_out,
-                   uint8_t                      ep_in,
                    void                        *ctx) {
     memset(state, 0, sizeof(*state));
 
+    state->transport = transport;
     state->ops = ops;
     state->custom = custom;
-    state->flash_write_buf = flash_write_buf;
+    state->shared = shared;
     state->ctx = ctx;
 
     state->state = PB_STATE_IDLE;
-
-    state->token = 0u;
-    state->rhport = rhport;
-    state->ep_out = ep_out;
-    state->ep_in = ep_in;
-    state->cmd_id = 0u;
 
     pb_set_status(state, PB_STATUS_OK, false);
 }
@@ -1114,15 +1185,18 @@ void picoboot_task(pb_state_block_t *state) {
             pb_task_custom_in(state);
             break;
         case PB_STATE_AWAIT_ZLP:
-            // Transition to IDLE happens in picoboot_vendor_tx_cb()
+            // Transition to IDLE happens in picoboot_tx_cb()
             break;
         case PB_STATE_AWAIT_ACK:
-            // Transition to IDLE happens in picoboot_vendor_rx_cb()
+            // Transition to IDLE happens in picoboot_rx_cb()
             break;
         case PB_STATE_DATA_OUT:
             pb_task_data_out(state);
             break;
         case PB_STATE_STALLED:
+            break;
+        case PB_STATE_ERASE:
+            pb_task_erase(state);
             break;
     }
 }
@@ -1163,7 +1237,7 @@ void picoboot_rx_cb(
         // as it likely won't ever get read otherwise.
         if ((available_bytes == 1) && (state->state != PB_STATE_DATA_OUT)){
             uint8_t dummy;
-            picoboot_vendor_read(&dummy, 1);
+            pb_t(state)->rx_read(state->transport, &dummy, 1);
         }
     }
 
@@ -1175,110 +1249,60 @@ void picoboot_rx_cb(
     }
 }
 
-bool picoboot_control_xfer_cb(
-    pb_state_block_t *state,
-    uint8_t rhport,
-    uint8_t stage,
-    tusb_control_request_t const *req
-) {
-    // Handle CLEAR_FEATURE(ENDPOINT_HALT) requests from the host to unstall our endpoints.
-    if ((req->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD) &&
-        (req->bRequest == TUSB_REQ_CLEAR_FEATURE) &&
-        (req->wValue == TUSB_REQ_FEATURE_EDPT_HALT)) {
-        uint8_t ep = (uint8_t)(req->wIndex & 0xFFu);
-        if (ep == state->ep_out || ep == state->ep_in) {
-            if (stage == CONTROL_STAGE_SETUP) {
-                DEBUG("CTRL: CLEAR_FEATURE(ENDPOINT_HALT) for EP%02x", ep);
-                // tinyusb will have unstalled the endpoint by the time we get
-                // here - we need to re-arm the endpoint
-                //
-                // The second test cannot fail: the enclosing condition has
-                // already established that ep is one of the two endpoints, so
-                // an ep that is not the OUT one is the IN one.
-                if (ep == state->ep_out) {
-                    DEBUG("Re-arming OUT endpoint");
-                    picoboot_vendor_read_clear();
-                } else if (ep == state->ep_in) {
-                    DEBUG("Re-arming IN endpoint");
-                    picoboot_vendor_write_clear();
-                }
-                // Do not touch the state machine, this is how the bootrom
-                // implementation handles it.
-                return tud_control_status(rhport, req);
-            }
-            return true;
-        }
+void picoboot_reset(pb_state_block_t *state) {
+    DEBUG("RESET");
+    const picoboot_transport_t *t = pb_t(state);
+    if (t->set_stalled) {
+        // Releasing a halt re-arms the endpoint and discards what it held, so
+        // both queues are emptied either way.
+        t->set_stalled(state->transport, false);
+    } else {
+        t->rx_clear(state->transport);
+        t->tx_clear(state->transport);
     }
 
-    if ((req->bmRequestType_bit.type != TUSB_REQ_TYPE_CLASS &&
-         req->bmRequestType_bit.type != TUSB_REQ_TYPE_VENDOR) ||
-        req->bmRequestType_bit.recipient != TUSB_REQ_RCPT_INTERFACE) {
-        DEBUG("CTRL: ignore type=%u recipient=%u",
-            req->bmRequestType_bit.type, req->bmRequestType_bit.recipient);
-        return false;
-    }
+    pb_set_state(state, PB_STATE_IDLE);
+    pb_set_status(state, PB_STATUS_OK, false);
 
-#if 0
-#define USB_DPRAM_BASE      0x50100000u
-#define EP3_OUT_BUF_CTRL    (*(volatile uint32_t *)(USB_DPRAM_BASE + 0x80 + (3 * 8) + 4))
-#define USB_BUFF_STATUS     (*(volatile uint32_t *)(0x50110058u))
+    // The RP2350 boot ROM clears the whole status, token and command ID
+    // included.
+    state->status.token  = 0;
+    state->status.cmd_id = 0;
+}
 
-// Key bits in BUF_CTRL
-#define BUF_CTRL_AVAIL      (1u << 10)
-#define BUF_CTRL_STALL      (1u << 11)
-#define BUF_CTRL_FULL       (1u << 15)
-#endif
+void picoboot_abort(pb_state_block_t *state) {
+    switch ((pb_state_t)state->state) {
+        case PB_STATE_AWAIT_ACK:
+            // The host has every byte, and only its acknowledgement is
+            // outstanding.  The command is complete, as it is when the host
+            // sends something else in place of the acknowledgement.
+            DEBUG("ABORT: the host has all the data, so the command succeeds");
+            pb_set_status(state, PB_STATUS_OK, false);
+            pb_set_state(state, PB_STATE_IDLE);
+            break;
 
-    switch (req->bRequest) {
-        case PICOBOOT_BREQUEST_INTERFACE_RESET:
-            if (stage == CONTROL_STAGE_SETUP) {
-                DEBUG("CTRL: IR");
-                picoboot_vendor_unstall_endpoint(state->ep_out);
-                picoboot_vendor_unstall_endpoint(state->ep_in);
-
-                // Clear out state
-                pb_set_state(state, PB_STATE_IDLE);
-                pb_set_status(state, PB_STATUS_OK, false);
-
-#if 0
-                DEBUG("bc3=0x%08lx a=%u s=%u f=%u bs=0x%08lx",
-                    EP3_OUT_BUF_CTRL,
-                    (EP3_OUT_BUF_CTRL & BUF_CTRL_AVAIL) ? 1 : 0,
-                    (EP3_OUT_BUF_CTRL & BUF_CTRL_STALL) ? 1 : 0,
-                    (EP3_OUT_BUF_CTRL & BUF_CTRL_FULL)  ? 1 : 0,
-                    USB_BUFF_STATUS);
-                for (volatile int ii = 0; ii < 10000000; ii++);
-#endif
-
-                return tud_control_status(rhport, req);
-            }
-            return true;
-
-        case PICOBOOT_BREQUEST_GET_CMD_STATUS:
-            if (stage == CONTROL_STAGE_SETUP) {
-                DEBUG("CTRL: GCS s=%u sc=%u t=0x%08x ip=%u",
-                    stage, state->status.status_code, state->status.token, state->status.in_progress);
-
-                // See if either endpoint is stalled
-                bool stalled_out = picoboot_vendor_is_endpoint_stalled(state->ep_out);
-                bool stalled_in  = picoboot_vendor_is_endpoint_stalled(state->ep_in);
-                if (stalled_out || stalled_in) {
-                    DEBUG("GCS Endpoint stalled: OUT=%u EP%02X IN=%u EP%02X", stalled_out, state->ep_out, stalled_in, state->ep_in);
-                    if (state->status.status_code == PB_STATUS_OK) {
-                        ERR("GCS: endpoint stalled but status OK, setting to UNKNOWN_ERROR");
-                        pb_set_status(state, PB_STATUS_UNKNOWN_ERROR, false);
-                        pb_set_state(state, PB_STATE_STALLED);
-                    }
-                }
-                return tud_control_xfer(rhport, req,
-                                        &state->status,
-                                        sizeof(state->status));
-            }
-            return true;
+        case PB_STATE_DATA_IN:
+        case PB_STATE_CUSTOM_IN:
+        case PB_STATE_DATA_OUT:
+            DEBUG("ABORT: the command fails");
+            pb_stall(state, PB_STATUS_UNKNOWN_ERROR);
+            break;
 
         default:
-            DEBUG("CTRL: unknown request 0x%02x", req->bRequest);
-            return false;
+            break;
     }
 }
 
+const picoboot_status_t *picoboot_status(pb_state_block_t *state) {
+    DEBUG("STATUS: sc=%u t=0x%08x ip=%u", state->status.status_code,
+          state->status.token, state->status.in_progress);
+
+    const picoboot_transport_t *t = pb_t(state);
+    if (t->is_stalled && t->is_stalled(state->transport) &&
+        state->status.status_code == PB_STATUS_OK) {
+        ERR("STATUS: endpoint stalled but status OK, setting to UNKNOWN_ERROR");
+        pb_set_status(state, PB_STATUS_UNKNOWN_ERROR, false);
+        pb_set_state(state, PB_STATE_STALLED);
+    }
+    return &state->status;
+}

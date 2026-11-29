@@ -7,32 +7,12 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "picobootx_version.h"
-#include "tusb.h"
-
-// tusb.h must be included before this header.
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-// ---------------------------------------------------------------------------
-// tinyusb configuration checkes
-//
-// This section consists of static asserts to verify the tinyusb configuration
-// is correctly configured for use as a picoboot backend.
-//
-// Items which cannot be asserted:
-// - The picoboot interface must be Class 0xFF, SubClass 0x00, Protocol, 0x00
-// - If you have a single interface, the picoboot interface must be interface
-//   0.
-// - If you have multiple interfaces, the picoboot interface must be interface
-//   1.  Strictly, this is not required by the spec, but is required by the
-//   current picotool implementation.  If you require a pair of CDC
-//   interfaces, it is recommended you add a dummy/unused/other interface as
-//   interface 0, then picoboot as interface 1, then CDC as interfaces 2/3.
-// ---------------------------------------------------------------------------
-_Static_assert(CFG_TUD_ENDPOINT0_SIZE == 64, "The picoboot protocol requires bMaxPacketSize0 of 64 in the device descriptor");
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -47,7 +27,10 @@ _Static_assert(CFG_TUD_ENDPOINT0_SIZE == 64, "The picoboot protocol requires bMa
 // Size of pb_state_block_t in bytes. Use this to allocate storage without
 // needing to include picoboot_private.h. Verified by _Static_assert in
 // picoboot_private.h.
-#define PICOBOOT_STATE_SIZE    84u
+#define PICOBOOT_STATE_SIZE    76u
+
+// Size of pb_shared_t in bytes, verified the same way.
+#define PICOBOOT_SHARED_SIZE   8u
 
 #define FLASH_SECTOR_SIZE      4096u
 #define FLASH_PAGE_SIZE        256u
@@ -174,8 +157,8 @@ _Static_assert(sizeof(pb_status_t) == 1, "pb_status_t size mismatch");
 typedef enum {
     PB_CAT_ACTION_SYNC,     // synchronous: call op, it returns, send ack
                             // (exclusive_access, exit_xip, enter_xip, reboot2)
-    PB_CAT_ACTION_ASYNC,    // async: call op to initiate, completion signalled
-                            // via callback (flash_erase)
+    PB_CAT_ACTION_ASYNC,    // run over several task passes, in progress until
+                            // the last (flash_erase)
     PB_CAT_DATA_IN,         // device->host data transfer
                             // (read, get_info, otp_read)
     PB_CAT_DATA_OUT,        // host->device data transfer
@@ -357,8 +340,8 @@ typedef struct {
     );
 
     // Write functions. write_prepare required for WRITE command.
-    // flash_page_write required if flash writes are to be supported;
-    // flash_write_buf must also be non-NULL.
+    // flash_page_write required if flash writes are to be supported, and the
+    // shared block's flash_write_buf must also be non-NULL.
     pb_status_t (*write_prepare)(
         uint32_t addr,
         uint32_t size,
@@ -371,7 +354,15 @@ typedef struct {
         void *ctx
     );
 
-    // Flash erase
+    // Flash erase.  flash_erase_prepare is offered the whole range FLASH_ERASE
+    // asks for, once, before any of it is erased.  flash_erase is then called
+    // once per block, in ascending order, until the range is erased.  args is
+    // the one block: a FLASH_BLOCK_SIZE block aligned to FLASH_BLOCK_SIZE, or a part
+    // of one FLASH_SECTOR_SIZE sector.  The command is in progress until the
+    // last block is erased, and a reset between blocks ends it with the rest of
+    // the range unerased.  Anything but PB_STATUS_OK fails the command and no
+    // further block is erased.  For a range of no bytes flash_erase isn't
+    // called.
     pb_status_t (*flash_erase_prepare)(const pb_addr_size_args_t *args, void *ctx);
     pb_status_t (*flash_erase)(const pb_addr_size_args_t *args, void *ctx);
 
@@ -494,14 +485,85 @@ typedef struct {
 typedef struct pb_state_block pb_state_block_t;
 
 // ---------------------------------------------------------------------------
+// Shared block — one per device, used by every instance on it
+//
+// It holds the flash write buffer and the lock that lets one command run at a
+// time across instances.  A command arriving while another instance using the
+// same block has one in progress fails with PB_STATUS_INVALID_STATE.  The lock
+// is taken when an instance reads a command, and released when that command
+// stops being in progress: it completes, it fails, or picoboot_reset is
+// called.
+//
+// Opaque to integrators.  Allocate PICOBOOT_SHARED_SIZE bytes with at least
+// 4-byte alignment, and initialise it with picoboot_shared_init before passing
+// it to picoboot_init.
+// ---------------------------------------------------------------------------
+
+typedef struct pb_shared pb_shared_t;
+
+// ---------------------------------------------------------------------------
+// Transport — how an instance reaches its host
+//
+// An instance moves bytes through a table of functions its transport
+// implements.  Every function receives the instance's transport context, a
+// pointer to the first word of the backend's own context.  That word holds the
+// address of the backend's table, so the state block keeps one pointer for
+// both.  A backend casts the context back to its own type.
+//
+// The receive side is a queue of bytes from the host and the transmit side a
+// queue of bytes to it.  A command arrives as 32 bytes on the receive side,
+// and a partial one is discarded.
+// ---------------------------------------------------------------------------
+
+typedef struct picoboot_transport picoboot_transport_t;
+typedef const picoboot_transport_t *const *pb_tctx_t;
+
+// What the host may do next.  An instance passes it to its transport on every
+// change of state.
+typedef enum {
+    PB_PHASE_COMMAND,   // send a command
+    PB_PHASE_OUT,       // send data, or the acknowledgement of an IN transfer
+    PB_PHASE_IN,        // read data
+    PB_PHASE_CLOSED,    // nothing - a command has been taken and not yet run
+} pb_phase_t;
+
+struct picoboot_transport {
+    // Bytes waiting on the receive side, read them, and discard them.
+    uint32_t (*rx_available)(pb_tctx_t t);
+    uint32_t (*rx_read)(pb_tctx_t t, void *buf, uint32_t len);
+    void     (*rx_clear)(pb_tctx_t t);
+
+    void     (*phase)(pb_tctx_t t, pb_phase_t phase);
+
+    // Room on the transmit side, queue bytes there, start sending them, and
+    // discard them.  tx_pending is true until the host has every byte queued.
+    uint32_t (*tx_available)(pb_tctx_t t);
+    uint32_t (*tx_write)(pb_tctx_t t, const void *buf, uint32_t len);
+    void     (*tx_flush)(pb_tctx_t t);
+    void     (*tx_clear)(pb_tctx_t t);
+    bool     (*tx_pending)(pb_tctx_t t);
+
+    // The zero-length packet that acknowledges a command over USB.  False if
+    // it could not be queued.  NULL for a transport without one: a command
+    // then completes as soon as it has run, and an IN transfer as soon as the
+    // host has the last byte.
+    bool     (*send_ack)(pb_tctx_t t);
+
+    // Whether either bulk endpoint is halted, and halt or release both.  NULL
+    // together for a transport that doesn't halt: a failed command then sets
+    // the status, discards both queues and leaves the instance ready for the
+    // next command.
+    bool     (*is_stalled)(pb_tctx_t t);
+    void     (*set_stalled)(pb_tctx_t t, bool stalled);
+};
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
-// Initialise the library.
-//   state           : caller-allocated state block (PICOBOOT_STATE_SIZE bytes,
-//                     4-byte aligned)
-//   ops             : standard PICOBOOT command callbacks
-//   custom          : extended magic dispatch; may be NULL
+// Initialise a shared block.
+//   shared          : caller-allocated shared block (PICOBOOT_SHARED_SIZE
+//                     bytes, 4-byte aligned)
 //   flash_write_buf : 256-byte, 4-byte-aligned buffer used to accumulate a
 //                     flash page.  NULL disables WRITE to flash, which then
 //                     returns PB_STATUS_NOT_PERMITTED once write_prepare has
@@ -514,37 +576,64 @@ typedef struct pb_state_block pb_state_block_t;
 //                     PSRAM, which answer through the same interface.  Which
 //                     of a device's memory that leaves is yours, and picobootx
 //                     does not check it.
-//   rhport          : TinyUSB root hub port (0 on RP2350)
-//   ep_out          : BULK OUT endpoint address
-//   ep_in           : BULK IN endpoint address
+void picoboot_shared_init(pb_shared_t *shared, uint8_t *flash_write_buf);
+
+// Initialise an instance.
+//   state           : caller-allocated state block (PICOBOOT_STATE_SIZE bytes,
+//                     4-byte aligned)
+//   transport       : the transport context - see Transport above
+//   shared          : the device's shared block.  NULL leaves this instance
+//                     without a flash write buffer and outside the lock.
+//   ops             : standard PICOBOOT command callbacks
+//   custom          : extended magic dispatch, or NULL
 //   ctx             : passed verbatim to all callbacks
 void picoboot_init(
     pb_state_block_t *state,
+    pb_tctx_t transport,
+    pb_shared_t *shared,
     const picoboot_ops_t *ops,
     const picoboot_custom_ops_t *custom,
-    uint8_t *flash_write_buf,
-    uint8_t rhport,
-    uint8_t ep_out,
-    uint8_t ep_in,
     void *ctx
 );
 
-// Call from your main loop / plugin task alongside tud_task().
+// Call from your main loop / plugin task alongside the transport's own task.
 void picoboot_task(pb_state_block_t *state);
 
-// Wire into tud_vendor_control_xfer_cb() — return its result directly.
-bool picoboot_control_xfer_cb(
-    pb_state_block_t *state,
-    uint8_t rhport,
-    uint8_t stage,
-    tusb_control_request_t const *req
-);
-
-// Call from your app_picoboot_tx_cb().
+// Call when the transport has sent what it was asked to.
 void picoboot_tx_cb(pb_state_block_t *state, uint32_t sent_bytes);
 
-// Call from your app_picoboot_rx_cb().
+// Call when the transport has received bytes from the host.
 void picoboot_rx_cb(pb_state_block_t *state, uint32_t count);
+
+// INTERFACE_RESET (RP2350 datasheet 5.6.5.1).  Releases the endpoints of a
+// transport that halts, discards both queues, returns the instance to waiting
+// for a command, and clears the status.  A command in progress is abandoned
+// and releases the lock.
+void picoboot_reset(pb_state_block_t *state);
+
+// Aborts the command in progress, for example when its host has stopped
+// responding, so the next command, from this host or another, can run.
+//
+// A command that sends data to the host, a READ for example, succeeds if the
+// host already has all of its data.  Any other command fails with
+// PB_STATUS_UNKNOWN_ERROR, the way any failed command fails on that
+// transport: on one that can halt, such as USB, both endpoints halt.  On one
+// that can't, the next command is taken at once.
+//
+// Does nothing if no command is in progress, or if the command in progress
+// isn't waiting on the host, for example a FLASH_ERASE.
+//
+// Call it from the same place as picoboot_task.
+void picoboot_abort(pb_state_block_t *state);
+
+// GET_COMMAND_STATUS (RP2350 datasheet 5.6.5.2).  The pointer is into the
+// state block and stays valid as long as it does.  The status changes as the
+// instance runs, so a transport that sends it over time copies it first.
+//
+// A transport whose endpoints are halted while the status reads
+// PB_STATUS_OK reports PB_STATUS_UNKNOWN_ERROR instead, because a host can't
+// act on a halt with no reason.
+const picoboot_status_t *picoboot_status(pb_state_block_t *state);
 
 // Helper to retrieve a unique 16 character serial number from the RP2350
 size_t picoboot_get_serial(uint16_t *buffer, size_t buf_size);

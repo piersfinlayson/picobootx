@@ -94,7 +94,7 @@ test-rust:
 	@# Everything else this depends on is held still by Cargo.lock, so a run
 	@# reports what picoboot-rs did and not what some other crate released.
 	@# picoboot-rs itself is taken fresh, which is the whole point of it.
-	cd $(INTEROP_DIR) && cargo update -p picoboot && cargo build --release
+	cd $(INTEROP_DIR) && cargo update -p picoboot -p picoboot-nusb && cargo build --release
 	sudo $(INTEROP_DIR)/interop.sh $(if $(filter 1,$(TRACE)),-v)
 
 # Both suites under coverage, under both implementations, merged.  Every line

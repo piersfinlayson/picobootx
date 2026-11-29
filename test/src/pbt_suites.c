@@ -20,6 +20,8 @@ const pbt_suite_t *const pbt_suites[] = {
     &pbt_suite_ops,
     &pbt_suite_bootrom,
     &pbt_suite_quirks,
+    &pbt_suite_instances,
+    &pbt_suite_abort,
 };
 
 const unsigned pbt_suite_count = sizeof(pbt_suites) / sizeof(pbt_suites[0]);

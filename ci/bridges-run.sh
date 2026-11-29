@@ -8,7 +8,7 @@
 #
 # The tree is copied out of the read-only mount before anything builds.  Both
 # targets write: the suite's objects land in test/build, and `make test-rust`
-# runs `cargo update -p picoboot`, which rewrites rust/interop/Cargo.lock - a
+# runs `cargo update` for picoboot, which rewrites rust/interop/Cargo.lock - a
 # tracked file.  Copying means a run cannot touch the working tree at all,
 # which matters because the machine this runs from is somebody's development
 # machine and not a runner with a fresh checkout.

@@ -140,7 +140,7 @@ static void scenario_single_byte_acknowledgement_ends_a_transfer(void) {
     PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_IDLE);
 
     // And the byte is swallowed rather than left in front of the next command.
-    PBT_CHECK_EQ(picoboot_vendor_available(), 0u);
+    PBT_CHECK_EQ(picoboot_tinyusb->rx_available(&picoboot_tinyusb), 0u);
 }
 
 static void scenario_the_next_command_also_ends_a_transfer(void) {

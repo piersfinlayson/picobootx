@@ -24,7 +24,7 @@ use embassy_rp::usb::{Driver, InterruptHandler};
 use embassy_usb::{Builder, Config};
 
 use picobootx::wire::FLASH_PAGE_SIZE;
-use picobootx::{Command, Custom, Endpoints, Filled, Status};
+use picobootx::{Command, Custom, Endpoints, Filled, Shared, Status};
 use picobootx_embassy::{PicobootClass, Rp2350EndpointControl};
 use picobootx_rp2350::Rp2350;
 
@@ -120,8 +120,10 @@ async fn main(_spawner: Spawner) {
     let mut bos_descriptor = [0u8; 16];
     let mut control_buf = [0u8; 64];
 
-    // picobootx requires a buffer for flash writes.
+    // picobootx requires a buffer for flash writes, which the shared block
+    // holds.
     let mut flash_page = [0u8; FLASH_PAGE_SIZE];
+    let shared = Shared::new(Some(&mut flash_page));
 
     // Built before the USB builder, which borrows the handler for its lifetime.
     // Hence endpoint addresses here, not the endpoints themselves.
@@ -136,7 +138,7 @@ async fn main(_spawner: Spawner) {
             sent: 0,
         },
         // Give the host a buffer to allow it to write to flash.
-        Some(&mut flash_page),
+        Some(&shared),
         // The same pair the descriptor declares below.
         Endpoints {
             out: EP_OUT,

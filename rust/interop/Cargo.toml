@@ -24,4 +24,5 @@ path = "src/main.rs"
 # report — a pin would hide it until somebody moved the pin.  tinyusb is pinned
 # for the opposite reason: nobody here can fix it if it moves.
 picoboot = { git = "https://github.com/piersfinlayson/picoboot.git", branch = "main" }
+picoboot-nusb = { git = "https://github.com/piersfinlayson/picoboot.git", branch = "main" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

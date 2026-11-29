@@ -272,6 +272,11 @@ void usbt_dcd_bus_reset(void) {
     dcd_event_bus_reset(USBT_RHPORT, TUSB_SPEED_FULL, false);
 }
 
+void usbt_dcd_unplug(void) {
+    usbt_dcd_reset();
+    dcd_event_bus_signal(USBT_RHPORT, DCD_EVENT_UNPLUGGED, false);
+}
+
 // ---------------------------------------------------------------------------
 // tinyusb's device controller interface
 // ---------------------------------------------------------------------------

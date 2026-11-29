@@ -146,37 +146,64 @@ macro_rules! routine {
 
 routine!(
     /// The routine that reboots the part, if it publishes one.
-    reboot, RebootFn, b'R', b'B'
+    reboot,
+    RebootFn,
+    b'R',
+    b'B'
 );
 routine!(
     /// The routine that answers system information, if it publishes one.
-    get_sys_info, GetSysInfoFn, b'G', b'S'
+    get_sys_info,
+    GetSysInfoFn,
+    b'G',
+    b'S'
 );
 routine!(
     /// The routine that reads and writes OTP, if it publishes one.
-    otp_access, OtpAccessFn, b'O', b'A'
+    otp_access,
+    OtpAccessFn,
+    b'O',
+    b'A'
 );
 routine!(
     /// The routine that erases flash, if it publishes one.
-    flash_range_erase, FlashRangeEraseFn, b'R', b'E'
+    flash_range_erase,
+    FlashRangeEraseFn,
+    b'R',
+    b'E'
 );
 routine!(
     /// The routine that programs flash, if it publishes one.
-    flash_range_program, FlashRangeProgramFn, b'R', b'P'
+    flash_range_program,
+    FlashRangeProgramFn,
+    b'R',
+    b'P'
 );
 routine!(
     /// The routine that connects the internal flash, if it publishes one.
-    connect_internal_flash, ConnectInternalFlashFn, b'I', b'F'
+    connect_internal_flash,
+    ConnectInternalFlashFn,
+    b'I',
+    b'F'
 );
 routine!(
     /// The routine that leaves execute-in-place, if it publishes one.
-    flash_exit_xip, FlashExitXipFn, b'E', b'X'
+    flash_exit_xip,
+    FlashExitXipFn,
+    b'E',
+    b'X'
 );
 routine!(
     /// The routine that flushes the XIP cache, if it publishes one.
-    flash_flush_cache, FlashFlushCacheFn, b'F', b'C'
+    flash_flush_cache,
+    FlashFlushCacheFn,
+    b'F',
+    b'C'
 );
 routine!(
     /// The routine that re-enters execute-in-place, if it publishes one.
-    flash_select_xip_read_mode, FlashSelectXipReadModeFn, b'X', b'M'
+    flash_select_xip_read_mode,
+    FlashSelectXipReadModeFn,
+    b'X',
+    b'M'
 );

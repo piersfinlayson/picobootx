@@ -15,6 +15,14 @@ size_t pbt_lib_state_align(void) {
     return _Alignof(struct pb_state_block);
 }
 
+size_t pbt_lib_shared_size(void) {
+    return sizeof(struct pb_shared);
+}
+
+size_t pbt_lib_shared_align(void) {
+    return _Alignof(struct pb_shared);
+}
+
 pb_state_t pbt_lib_state_of(const pb_state_block_t *state) {
     return state->state;
 }
@@ -28,6 +36,7 @@ const char *pbt_lib_state_name(pb_state_t state) {
         case PB_STATE_AWAIT_ZLP:
         case PB_STATE_AWAIT_ACK:
         case PB_STATE_STALLED:
+        case PB_STATE_ERASE:
             return pb_state_to_str[state];
         default:
             return NULL;
@@ -54,7 +63,8 @@ uint32_t pbt_lib_layout(uint32_t *out, uint32_t len) {
         [PBT_LAYOUT_OPS_OFF_OTP_WRITE]     = (uint32_t)offsetof(picoboot_ops_t, otp_write),
         [PBT_LAYOUT_CUSTOM_OPS_SIZE]       = (uint32_t)sizeof(picoboot_custom_ops_t),
         [PBT_LAYOUT_CUSTOM_OPS_OFF_FILL]   = (uint32_t)offsetof(picoboot_custom_ops_t, fill),
-        [PBT_LAYOUT_CTRL_REQUEST_SIZE]     = (uint32_t)sizeof(tusb_control_request_t),
+        [PBT_LAYOUT_TRANSPORT_SIZE]        = (uint32_t)sizeof(picoboot_transport_t),
+        [PBT_LAYOUT_TRANSPORT_OFF_SET_STALLED] = (uint32_t)offsetof(picoboot_transport_t, set_stalled),
     };
     uint32_t n = len < PBT_LAYOUT_COUNT ? len : PBT_LAYOUT_COUNT;
     for (uint32_t i = 0; i < n; i++) {

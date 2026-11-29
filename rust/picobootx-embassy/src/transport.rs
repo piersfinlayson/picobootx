@@ -10,7 +10,8 @@
 //! The driver task moves packets between the queues and the endpoints, and
 //! this is the view the protocol takes of the same queues.
 
-use picobootx::{Direction, Transport};
+use embassy_usb_driver::Direction;
+use picobootx::{Phase, Transport};
 
 use crate::endpoint::EndpointControl;
 use crate::fifo::Fifo;
@@ -128,17 +129,35 @@ impl<E: EndpointControl> Xport<E> {
         self.tx.read(&mut buf[..n])
     }
 
-    /// Put back the endpoints picoboot halted, and only those.
+    /// Which of the endpoints picoboot halted the host has since cleared, OUT
+    /// then IN.
+    ///
+    /// embassy-usb answers CLEAR_FEATURE(ENDPOINT_HALT) by clearing the halt,
+    /// so an endpoint picoboot halted that is no longer halted is one the host
+    /// cleared.  Read before anything else unhalts the endpoints.
+    pub(crate) fn cleared(&self) -> (bool, bool) {
+        (
+            self.owed_out && !self.ep_ctl.is_stalled(self.ep_out),
+            self.owed_in && !self.ep_ctl.is_stalled(self.ep_in),
+        )
+    }
+
+    /// Put back the endpoints picoboot halted.
+    ///
+    /// A host that cleared a halt reset its own data toggle for that endpoint
+    /// to DATA0, so the endpoint is resynced to match.  A host that recovered
+    /// with INTERFACE RESET alone moved neither toggle, so an endpoint it did
+    /// not clear keeps its toggle, and is only no longer owed.
     ///
     /// Resyncing writes the whole buffer control word, so an endpoint that was
     /// not halted would have whatever it was carrying taken back off the
     /// controller.
-    pub(crate) fn resync(&mut self) {
+    pub(crate) fn resync(&mut self, (cleared_out, cleared_in): (bool, bool)) {
         let mps = self.max_packet_size;
-        if core::mem::take(&mut self.owed_out) {
+        if core::mem::take(&mut self.owed_out) && cleared_out {
             self.ep_ctl.resync(self.ep_out, mps);
         }
-        if core::mem::take(&mut self.owed_in) {
+        if core::mem::take(&mut self.owed_in) && cleared_in {
             self.ep_ctl.resync(self.ep_in, mps);
         }
     }
@@ -198,8 +217,8 @@ impl<E: EndpointControl> Transport for Xport<E> {
         self.tx.write(&[0]) == 1
     }
 
-    fn is_stalled(&self, dir: Direction) -> bool {
-        self.ep_ctl.is_stalled(self.addr(dir))
+    fn is_stalled(&self) -> bool {
+        self.halted()
     }
 
     // Unhalting drops what the endpoint's queue is holding as well, so a
@@ -211,28 +230,27 @@ impl<E: EndpointControl> Transport for Xport<E> {
         self.tx.len() > 0 || self.tx_armed
     }
 
-    // Nothing to do.  The device task reads the host-to-device endpoint only in
-    // the states that expect something from the host, and it takes that list
-    // from the protocol's own state.  The list is the states where reading is
-    // right, so a state added later is out of it until someone says otherwise.
-    fn set_rx_paused(&mut self, _paused: bool) {}
+    // The device task also reads the host-to-device endpoint only in the states
+    // that expect something from the host.  That alone leaves the buffer the
+    // driver armed after the last read open to the host.
+    fn phase(&mut self, phase: Phase) {
+        let nak = matches!(phase, Phase::In | Phase::Closed);
+        self.ep_ctl.set_nak(self.ep_out, nak);
+    }
 
-    fn set_stalled(&mut self, dir: Direction, stalled: bool) {
-        self.ep_ctl.set_stalled(self.addr(dir), stalled);
+    fn set_stalled(&mut self, stalled: bool) {
+        self.ep_ctl.set_stalled(self.ep_out, stalled);
+        self.ep_ctl.set_stalled(self.ep_in, stalled);
         if stalled {
             // Halting is what leaves an endpoint owing a resync.  Clearing the
             // halt does not settle it — the toggle and the receive buffer are
             // still where the halt left them — so the record survives until
             // resync puts the endpoint back.
-            match dir {
-                Direction::Out => self.owed_out = true,
-                Direction::In => self.owed_in = true,
-            }
+            self.owed_out = true;
+            self.owed_in = true;
         } else {
-            match dir {
-                Direction::Out => self.rx.clear(),
-                Direction::In => self.tx.clear(),
-            }
+            self.rx.clear();
+            self.tx.clear();
         }
     }
 }

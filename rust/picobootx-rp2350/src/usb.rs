@@ -12,8 +12,9 @@
 //! protocol can be served whatever the stack above offers.
 //!
 //! What they touch is the buffer control word of one endpoint, in the USB
-//! controller's dual-port RAM.  Nothing here allocates an endpoint, enables
-//! one, or moves data — the stack still owns all of that.
+//! controller's dual-port RAM, and that endpoint's bits in the controller's
+//! EP_ABORT and EP_ABORT_DONE registers.  Nothing here allocates an endpoint,
+//! enables one, or moves data — the stack still owns all of that.
 //!
 //! Compiled only for a build for the part, since there is no register map
 //! under anything else.
@@ -44,6 +45,25 @@ const STALL: u32 = 1 << 11;
 
 /// The data PID of buffer 0.
 const PID_0: u32 = 1 << 13;
+
+/// Where the USB controller's registers answer from.
+const USB_REGS: usize = 0x5011_0000;
+
+/// An endpoint whose bit is set here NAKs every packet, whatever its buffer
+/// control word holds.  Two bits per endpoint, IN then OUT.
+const EP_ABORT: usize = USB_REGS + 0x60;
+
+/// The controller sets an endpoint's bit here once that endpoint, NAKing
+/// through EP_ABORT, has finished any transaction it was part way through.
+const EP_ABORT_DONE: usize = USB_REGS + 0x64;
+
+/// A write this far above a register sets the bits written and leaves the
+/// others.
+const ATOMIC_SET: usize = 0x2000;
+
+/// A write this far above a register clears the bits written and leaves the
+/// others.
+const ATOMIC_CLEAR: usize = 0x3000;
 
 /// The buffer control word of the endpoint at this address.
 ///
@@ -111,6 +131,37 @@ pub fn set_stalled(ep_addr: u8, stalled: bool) {
             value &= !STALL;
         }
         ctrl.write_volatile(value);
+    }
+}
+
+/// The endpoint's bit in EP_ABORT and EP_ABORT_DONE.
+fn abort_bit(ep_addr: u8) -> u32 {
+    let n = u32::from(ep_addr) & (EP_COUNT as u32 - 1);
+    let out = u32::from(ep_addr & 0x80 == 0);
+    1 << (2 * n + out)
+}
+
+/// NAK every packet on the endpoint at this address, or stop.
+///
+/// The buffer control word is left alone, so a buffer armed before the NAK is
+/// still armed after it, with the same length and data toggle.  Setting the
+/// NAK returns once any transaction already under way on the endpoint has
+/// finished, so the buffer control word may be written while the NAK is set.
+pub fn set_nak(ep_addr: u8, nak: bool) {
+    let bit = abort_bit(ep_addr);
+    // SAFETY: both are the controller's own registers, written through the
+    // part's atomic set and clear aliases, which change only the bit written.
+    // Volatile because the controller writes EP_ABORT_DONE as well.
+    unsafe {
+        if nak {
+            ((EP_ABORT + ATOMIC_SET) as *mut u32).write_volatile(bit);
+            while (EP_ABORT_DONE as *const u32).read_volatile() & bit == 0 {
+                core::hint::spin_loop();
+            }
+        } else {
+            ((EP_ABORT_DONE + ATOMIC_CLEAR) as *mut u32).write_volatile(bit);
+            ((EP_ABORT + ATOMIC_CLEAR) as *mut u32).write_volatile(bit);
+        }
     }
 }
 

@@ -24,12 +24,12 @@ use std::time::Duration;
 use picobootx::Status;
 use picobootx::wire::MAGIC;
 use picobootx_hw_host::{
-    ACCESS_EXCLUSIVE, ACCESS_EXCLUSIVE_AND_EJECT, ACCESS_NOT_EXCLUSIVE, Board, CMD_ENTER_XIP,
-    CMD_EXCLUSIVE_ACCESS, CMD_EXEC, CMD_EXIT_XIP, CMD_FLASH_ERASE, CMD_GET_INFO, CMD_READ,
-    CMD_REBOOT_OLD, CMD_REBOOT2, CMD_VECTORIZE_FLASH, CMD_WRITE, EP_IN, EP_OUT, FLASH_BLOCK,
-    FLASH_PAGE, FLASH_SECTOR, INFO_ARGS_LEN, INFO_COUNT_LEN, INFO_HEADER_LEN, INFO_SYS,
-    INFO_UF2_STATUS, INFO_UF2_TARGET, INFO_UNNAMED, MAX_PACKET, REBOOT_ARGS_LEN, REBOOT_NORMAL,
-    take_device_arg, wait_back, wait_gone,
+    ACCESS_EXCLUSIVE, ACCESS_EXCLUSIVE_AND_EJECT, ACCESS_NOT_EXCLUSIVE, BUF_CTRL_AVAILABLE,
+    BUF_CTRL_DATA1, Board, CMD_ENTER_XIP, CMD_EXCLUSIVE_ACCESS, CMD_EXEC, CMD_EXIT_XIP,
+    CMD_FLASH_ERASE, CMD_GET_INFO, CMD_READ, CMD_REBOOT_OLD, CMD_REBOOT2, CMD_VECTORIZE_FLASH,
+    CMD_WRITE, EP_IN, EP_OUT, FLASH_BLOCK, FLASH_PAGE, FLASH_SECTOR, INFO_ARGS_LEN, INFO_COUNT_LEN,
+    INFO_HEADER_LEN, INFO_SYS, INFO_UF2_STATUS, INFO_UF2_TARGET, INFO_UNNAMED, MAX_PACKET,
+    REBOOT_ARGS_LEN, REBOOT_NORMAL, take_device_arg, wait_back,
 };
 
 // PICOBOOT's read, and an address the RP2350 defaults refuse.  The refusal is
@@ -212,18 +212,23 @@ enum Read {
 /// exists to catch into flakiness, so the retry is reported as the failure it
 /// is.
 fn read_word(board: &mut Board, addr: u32) -> Read {
+    read_bytes(board, addr, READ_LEN)
+}
+
+/// The same, for a read of any length.
+fn read_bytes(board: &mut Board, addr: u32, len: u32) -> Read {
     let mut args = [0u8; 8];
     args[0..4].copy_from_slice(&addr.to_le_bytes());
-    args[4..8].copy_from_slice(&READ_LEN.to_le_bytes());
+    args[4..8].copy_from_slice(&len.to_le_bytes());
 
     for attempt in 0..2 {
-        if let Err(e) = board.send_cmd(CMD_READ, READ_LEN, &args) {
+        if let Err(e) = board.send_cmd(CMD_READ, len, &args) {
             if attempt == 1 {
                 return Read::Never(format!("the command would not go out: {e}"));
             }
             continue;
         }
-        match board.read_reply(READ_LEN as usize) {
+        match board.read_reply(len as usize) {
             Ok(data) => {
                 // The host's half of the acknowledgement.  Without it the
                 // device stays in AwaitAck and the next command arrives where
@@ -309,6 +314,10 @@ async fn main() -> ExitCode {
         abandoned(&mut run, &mut board).await;
         abandoned_mid_reply(&mut run, &mut board).await;
         command_inside_an_unfinished_reply(&mut run, &mut board).await;
+    }
+
+    if run.group("halt-armed") {
+        halt_armed(&mut run, &mut board).await;
     }
 
     if run.group("multi-packet") {
@@ -462,6 +471,334 @@ async fn refusal(run: &mut Runner, board: &mut Board) {
     );
 }
 
+/// Which way a command was moving data when it failed.
+#[derive(Clone, Copy)]
+enum Direction {
+    /// A READ, with a reply packet armed and not yet taken.
+    In,
+    /// A WRITE, with a buffer armed for data the host has not sent.
+    Out,
+}
+
+/// How the host recovers from the halt.
+#[derive(Clone, Copy)]
+enum Recovery {
+    /// INTERFACE RESET alone, which releases the halt without touching either
+    /// end's data toggle.  picotool and picoflash recover this way.
+    ResetOnly,
+    /// CLEAR_FEATURE on each halt the device reports, then INTERFACE RESET.
+    /// The clear puts both ends back to DATA0.  The `onerom` CLI recovers this
+    /// way.
+    ClearThenReset,
+}
+
+/// The data-toggle bit an armed buffer control word holds, as 0 or 1.
+fn pid_of(word: u32) -> u8 {
+    u8::from(word & BUF_CTRL_DATA1 != 0)
+}
+
+/// A command that fails part way through its data phase, with a buffer still
+/// armed on the endpoint it was moving data on.
+///
+/// Arming a buffer moves the endpoint's data toggle.  A halt that drops the
+/// buffer without moving the toggle back leaves the device a packet ahead of
+/// the host in that direction, and INTERFACE RESET does not touch toggles, so a
+/// host that recovers with it alone loses its next packet.  A host that clears
+/// the halts first puts both ends back to DATA0 and is unaffected.  The device
+/// is asked to abort the command, as it does on giving up on a host that
+/// stopped, and each recovery is then asked whether the next transfer in each
+/// direction is served.
+///
+/// Each case runs twice, the second time after a command that moves both data
+/// toggles on by one.  A device that sets a toggle to a fixed value passes
+/// whenever the host's toggle happens to have that value, so one parity alone
+/// can pass by chance.
+async fn halt_armed(run: &mut Runner, board: &mut Board) {
+    let scratch = match board.scratch().await {
+        Ok(s) => s,
+        Err(e) => {
+            run.check("the device says where to work", Err(e));
+            return;
+        }
+    };
+
+    // Two blocks that answer differently, so a reply identifies its own command and
+    // a reply shifted by a packet does not match either.
+    let first: Vec<u8> = (0..LONG_READ_LEN).map(|i| (i as u8) ^ 0x5a).collect();
+    let second: Vec<u8> = (0..LONG_READ_LEN)
+        .map(|i| (i as u8).wrapping_mul(7) ^ 0xc3)
+        .collect();
+    let first_at = scratch.ram;
+    let second_at = scratch.ram + LONG_READ_LEN;
+    let write_at = scratch.ram + 2 * LONG_READ_LEN;
+
+    run.check(
+        "the two blocks are written and read back",
+        async {
+            board.quiesce().await?;
+            board.write_mem(first_at, &first)?;
+            board.write_mem(second_at, &second)?;
+            let a = board.read_mem(first_at, LONG_READ_LEN)?;
+            let b = board.read_mem(second_at, LONG_READ_LEN)?;
+            if a == first && b == second {
+                Ok(())
+            } else {
+                Err("what was read back differs from what was written".into())
+            }
+        }
+        .await,
+    );
+
+    for direction in [Direction::In, Direction::Out] {
+        for recovery in [Recovery::ResetOnly, Recovery::ClearThenReset] {
+            for shifted in [false, true] {
+                halt_armed_case(
+                    run, board, direction, recovery, shifted, first_at, write_at, second_at,
+                    &second,
+                )
+                .await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn halt_armed_case(
+    run: &mut Runner,
+    board: &mut Board,
+    direction: Direction,
+    recovery: Recovery,
+    shifted: bool,
+    first_at: u32,
+    write_at: u32,
+    second_at: u32,
+    second: &[u8],
+) {
+    let label = match (direction, recovery) {
+        (Direction::In, Recovery::ResetOnly) => "IN, INTERFACE RESET alone",
+        (Direction::In, Recovery::ClearThenReset) => "IN, CLEAR_FEATURE then INTERFACE RESET",
+        (Direction::Out, Recovery::ResetOnly) => "OUT, INTERFACE RESET alone",
+        (Direction::Out, Recovery::ClearThenReset) => "OUT, CLEAR_FEATURE then INTERFACE RESET",
+    };
+    run.note(&format!(
+        "{label}{}",
+        if shifted {
+            ", toggles moved on by one"
+        } else {
+            ""
+        }
+    ));
+
+    if let Err(e) = board.quiesce().await {
+        run.check("the board starts the case waiting for a command", Err(e));
+        return;
+    }
+
+    // A command with no data phase is one packet each way, so it moves both
+    // toggles on by one.
+    if shifted && let Err(e) = board.sync_cmd(CMD_EXIT_XIP, &[]) {
+        run.check("the toggles are moved on by one", Err(e));
+        return;
+    }
+
+    // The stimulus: a command left part way through its data phase.
+    let mut args = [0u8; 8];
+    let started = match direction {
+        Direction::In => {
+            args[0..4].copy_from_slice(&first_at.to_le_bytes());
+            args[4..8].copy_from_slice(&LONG_READ_LEN.to_le_bytes());
+            board
+                .send_cmd(CMD_READ, LONG_READ_LEN, &args)
+                .and_then(|()| board.read_reply(MAX_PACKET).map(|_| ()))
+        }
+        Direction::Out => {
+            args[0..4].copy_from_slice(&write_at.to_le_bytes());
+            args[4..8].copy_from_slice(&LONG_READ_LEN.to_le_bytes());
+            board
+                .send_cmd(CMD_WRITE, LONG_READ_LEN, &args)
+                .and_then(|()| board.send_data(&[0xeeu8; MAX_PACKET]))
+        }
+    };
+    if let Err(e) = started {
+        run.check(
+            "the command is left part way through its data phase",
+            Err(e),
+        );
+        return;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // The stimulus has to be what it claims: a buffer armed on the endpoint
+    // the command was moving data on.  Without it a pass says nothing.
+    let armed_pid = match board.buf_ctrl().await {
+        Ok((in_word, out_word)) => {
+            let word = match direction {
+                Direction::In => in_word,
+                Direction::Out => out_word,
+            };
+            run.note(&format!(
+                "before the halt: IN {in_word:#010x}, OUT {out_word:#010x}"
+            ));
+            if word & BUF_CTRL_AVAILABLE != 0 {
+                run.check(
+                    "a buffer is armed on the endpoint the command was using",
+                    Ok(()),
+                );
+                Some(pid_of(word))
+            } else {
+                run.check(
+                    "a buffer is armed on the endpoint the command was using",
+                    Err(format!("its buffer control word is {word:#010x}")),
+                );
+                None
+            }
+        }
+        Err(e) => {
+            run.check(
+                "a buffer is armed on the endpoint the command was using",
+                Err(e),
+            );
+            None
+        }
+    };
+
+    run.check("the device aborts the command", board.fail_command().await);
+
+    run.check(
+        "the device reports both endpoints halted",
+        match (
+            board.endpoint_halted(EP_IN).await,
+            board.endpoint_halted(EP_OUT).await,
+        ) {
+            (Ok(true), Ok(true)) => Ok(()),
+            (Ok(i), Ok(o)) => Err(format!("it reports IN halted={i}, OUT halted={o}")),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+    );
+
+    run.check(
+        "the device reports UNKNOWN_ERROR",
+        match board.command_status().await {
+            Ok(status) if status.len() >= 8 => {
+                let code = u32::from_le_bytes([status[4], status[5], status[6], status[7]]);
+                if code == Status::UnknownError as u32 {
+                    Ok(())
+                } else {
+                    Err(format!("it reported {code}"))
+                }
+            }
+            Ok(s) => Err(format!("the status block was {} bytes", s.len())),
+            Err(e) => Err(e),
+        },
+    );
+
+    let recovered = async {
+        if matches!(recovery, Recovery::ClearThenReset) {
+            for addr in [EP_IN, EP_OUT] {
+                if board.endpoint_halted(addr).await? {
+                    board.clear_halt(addr).await?;
+                }
+            }
+        }
+        board.interface_reset().await
+    }
+    .await;
+    run.check("the device accepts the recovery", recovered);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Where the device's OUT toggle stands for the next command, against where
+    // the host's does.  After INTERFACE RESET alone the host's next OUT packet
+    // has the toggle the dropped buffer was waiting for.  After a clear it has
+    // DATA0.  Only the OUT case knows the host's toggle, since only
+    // there was the dropped buffer an OUT one.
+    if let Ok((in_word, out_word)) = board.buf_ctrl().await {
+        run.note(&format!(
+            "after recovery: IN {in_word:#010x}, OUT {out_word:#010x}"
+        ));
+        if let (Direction::Out, Some(pid)) = (direction, armed_pid) {
+            let host_next = match recovery {
+                Recovery::ResetOnly => pid,
+                Recovery::ClearThenReset => 0,
+            };
+            let device_next = pid_of(out_word);
+            run.note(&format!(
+                "the host's next OUT packet is DATA{host_next}, and the device is armed for \
+                 DATA{device_next}"
+            ));
+        }
+    }
+
+    // The question: the first transfer each way after recovery.  The read's
+    // command is the first OUT packet and its reply the first IN one.  The
+    // command packet goes out on its own first, and what the device made of it
+    // is noted before the reply is read, since a packet the device discarded
+    // and one it never received fail the read the same way.
+    let mut cmd_args = [0u8; 8];
+    cmd_args[0..4].copy_from_slice(&second_at.to_le_bytes());
+    cmd_args[4..8].copy_from_slice(&LONG_READ_LEN.to_le_bytes());
+    let sent = board.send_cmd(CMD_READ, LONG_READ_LEN, &cmd_args);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    run.note(&format!(
+        "the first command packet's write: {}",
+        match &sent {
+            Ok(()) => "completed".to_string(),
+            Err(e) => e.clone(),
+        }
+    ));
+    if let Ok(d) = board.diagnostics().await {
+        run.note(&format!("the device after it: {d}"));
+    }
+    let first_try = if sent.is_ok() {
+        match board.read_reply(LONG_READ_LEN as usize) {
+            Ok(data) => board.ack().map(|()| data),
+            Err(e) => Err(e),
+        }
+    } else {
+        Err("the command would not go out".into())
+    };
+    run.check(
+        "the first read after recovery is served with the right data",
+        match first_try.map(Read::FirstTime).unwrap_or_else(|_| {
+            match read_bytes(board, second_at, LONG_READ_LEN) {
+                Read::FirstTime(_) | Read::OnRetry(_) => {
+                    Read::OnRetry("the first attempt was lost".into())
+                }
+                never => never,
+            }
+        }) {
+            Read::FirstTime(data) if data == second => Ok(()),
+            Read::FirstTime(data) => Err(format!(
+                "it was served, but {} of {} bytes differ",
+                data.iter().zip(second).filter(|(a, b)| a != b).count(),
+                second.len()
+            )),
+            Read::OnRetry(_) => Err(
+                "the first attempt was lost and the retry worked - a data toggle was left out \
+                 of step"
+                    .into(),
+            ),
+            Read::Never(e) => Err(e),
+        },
+    );
+
+    let pattern: Vec<u8> = (0..LONG_READ_LEN)
+        .map(|i| (i as u8).wrapping_add(0x11))
+        .collect();
+    run.check(
+        "a write after recovery is stored",
+        async {
+            board.write_mem(write_at, &pattern)?;
+            let back = board.read_mem(write_at, LONG_READ_LEN)?;
+            if back == pattern {
+                Ok(())
+            } else {
+                Err("what was read back differs from what was written".into())
+            }
+        }
+        .await,
+    );
+}
+
 /// A host that walks away mid-transfer does not cost the next host its reply.
 ///
 /// The device arms a reply and the host never collects it.  Left on the
@@ -474,7 +811,7 @@ async fn refusal(run: &mut Runner, board: &mut Board) {
 /// and this is the same claim asked of picobootx.  It needs a wire: nothing
 /// below the controller's own buffer is visible to a model.
 async fn abandoned(run: &mut Runner, board: &mut Board) {
-    // Two addresses that answer differently, so a reply names its own command.
+    // Two addresses that answer differently, so a reply identifies its own command.
     // Checked rather than assumed, since a part where they matched would make
     // everything below vacuous.
     let (first, second) = match (
@@ -1688,6 +2025,9 @@ async fn reboot(run: &mut Runner, mut board: Board) -> Option<Board> {
         }
     };
 
+    // Watched from before the request, so the board can't leave unseen.
+    let departure = board.watch_departure();
+
     // The reboot itself, with a delay so the acknowledgement can be collected
     // first.
     let acknowledged = board
@@ -1703,7 +2043,11 @@ async fn reboot(run: &mut Runner, mut board: Board) -> Option<Board> {
     let firmware = board.firmware;
     drop(board);
 
-    match wait_gone(firmware, Duration::from_secs(5)).await {
+    let gone = match departure {
+        Ok(d) => d.wait(Duration::from_secs(5)).await,
+        Err(e) => Err(e),
+    };
+    match gone {
         Ok(seen) => {
             run.check("the board leaves the bus", Ok(()));
             run.note(&format!(

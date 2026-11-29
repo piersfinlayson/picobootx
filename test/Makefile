@@ -53,9 +53,11 @@ OPT     ?= -O1 -g
 
 # Which suite is being built.
 #
-#   core  picobootx's core and default implementations, against the harness's
-#         own stand-in for the USB transport.  No tinyusb.
-#   usb   the same, plus picobootx_vendor.c, against real tinyusb driven by a
+#   core  picobootx's core, default implementations and tinyusb control
+#         requests, against the harness's own stand-in for the tinyusb driver
+#         and a second transport that neither acknowledges nor halts.  No
+#         tinyusb.
+#   usb   the same, plus picobootx_tinyusb.c, against real tinyusb driven by a
 #         host device controller and a model of a USB host.  This is the only
 #         way to reach the vendor driver, since it is a tinyusb class driver and
 #         nothing below usbd can call it.
@@ -124,9 +126,9 @@ LLVM_COV      ?= $(LLVM_BIN)/llvm-cov
 # runtime does not link at all, so it must not reach an ordinary build.
 RUST_INSTRUMENT := -C instrument-coverage
 
-# The Rust library is an archive cargo builds.  It carries the protocol and the
+# The Rust library is an archive cargo builds.  It contains the protocol and the
 # default RP2350 implementations, so nothing in ../src is compiled for it but
-# the tinyusb vendor driver.
+# the tinyusb driver and its control requests.
 #
 # Under coverage the archive is a different build of the same crates — it
 # carries LLVM's counters — so it is built into a target directory of its own.
@@ -250,13 +252,14 @@ TINYUSB_CFLAGS := $(filter-out -Werror,$(CFLAGS)) -Wno-unused-parameter
 
 ifneq ($(filter usb usbip,$(SUITE)),)
 
-# picobootx_vendor.c joins the library here.  It defines vendord_init, _open,
+# picobootx_tinyusb.c joins the library here.  It defines vendord_init, _open,
 # _reset, _deinit and _xfer_cb — tinyusb's own vendor class driver hooks — so it
 # stands in for class/vendor/vendor_device.c, which is why that file is not
 # among the tinyusb sources below.
 LIB_SRC := \
 	$(if $(filter c,$(LIB)),$(ROOT)/src/picobootx.c $(ROOT)/src/picobootx_impl.c) \
-	$(ROOT)/src/picobootx_vendor.c
+	$(ROOT)/src/picobootx_tinyusb.c \
+	$(ROOT)/src/picobootx_tinyusb_control.c
 
 # Not the list in ../tinyusb.mk: that one is what a device build compiles, and
 # this build supplies its own controller in usb/usbt_dcd.c rather than
@@ -275,6 +278,7 @@ DEVICE_SRC := \
 	src/pbt_device.c \
 	src/pbt_lib_$(LIB).c \
 	src/pbt_ops.c \
+	src/pbt_plain.c \
 	usb/usbt_dcd.c \
 	usb/usbt_app.c \
 	usb/usbt_descriptors.c
@@ -317,11 +321,13 @@ VPATH := $(ROOT)/src:src:usb:usb/suites:usbip:$(TINYUSB_DIR)/src:$(TINYUSB_DIR)/
 
 else
 
-# The library under test.  picobootx_vendor.c is deliberately absent: it is the
-# tinyusb vendor driver, and the harness supplies its own implementation of the
-# picoboot_vendor_* API it provides.  The usb suite covers it.
+# The library under test.  picobootx_tinyusb.c is deliberately absent: it is the
+# tinyusb vendor driver, and the harness supplies its own stand-in for the
+# transport and endpoint addresses it provides.  The usb suite covers it.
+# picobootx_tinyusb_control.c answers control requests and is the same in both.
 LIB_SRC := \
-	$(if $(filter c,$(LIB)),$(ROOT)/src/picobootx.c $(ROOT)/src/picobootx_impl.c)
+	$(if $(filter c,$(LIB)),$(ROOT)/src/picobootx.c $(ROOT)/src/picobootx_impl.c) \
+	$(ROOT)/src/picobootx_tinyusb_control.c
 
 HARNESS_SRC := \
 	src/pbt_core.c \
@@ -331,6 +337,7 @@ HARNESS_SRC := \
 	src/pbt_suites.c \
 	src/pbt_device.c \
 	src/pbt_wire.c \
+	src/pbt_plain.c \
 	src/pbt_ops.c
 
 SUITE_SRC := \
@@ -343,7 +350,9 @@ SUITE_SRC := \
 	suites/transport.c \
 	suites/ops.c \
 	suites/bootrom.c \
-	suites/quirks.c
+	suites/quirks.c \
+	suites/instances.c \
+	suites/abort.c
 
 SRC := $(LIB_SRC) $(HARNESS_SRC) $(SUITE_SRC)
 VPATH := $(ROOT)/src:src:suites
@@ -363,9 +372,9 @@ TU_OBJ := $(patsubst %.c,$(BUILD)/tu/%.o,$(notdir $(TINYUSB_SRC)))
 # to LIB_SRC, so the harness exercising itself never counts towards what the
 # library reached.
 #
-# picobootx_vendor.c is not in LIB_SRC and so is absent from the data rather
-# than reported as nothing reached.  It is the tinyusb vendor driver this suite
-# replaces, and it is compiled by examples/tinyusb.
+# In the core suite picobootx_tinyusb.c is not in LIB_SRC and so is absent from
+# the data rather than reported as nothing reached.  It is the tinyusb vendor
+# driver this suite replaces, and the usb suite measures it.
 #
 # Everything the suite cannot reach is marked in the library with an
 # LCOV_UNREACHABLE_START / LCOV_UNREACHABLE_STOP pair, and every one of those
@@ -496,16 +505,16 @@ endif
 # Every source file of the library, whichever suite reaches it.  Named here
 # rather than taken from LIB_SRC, because LIB_SRC is whatever the current
 # invocation is building and the gate is about the library as a whole:
-# picobootx_vendor.c is only in the usb suite's build, and a gate that forgot it
-# when invoked from the core suite would pass while measuring two files out of
-# three.
+# picobootx_tinyusb.c is only in the usb suite's build, and a gate that forgot
+# it when invoked from the core suite would pass while measuring the rest.
 #
-# Under LIB=rust the only C left is picobootx_vendor.c, and that is all this
-# measures: the protocol and the default implementations are then the Rust
-# archive's, which carries no gcov counters.
+# Under LIB=rust the only C left is the tinyusb driver and its control
+# requests, and that is all this measures: the protocol and the default
+# implementations are then the Rust archive's, which has no gcov counters.
 COV_LIB_SRC := \
 	$(if $(filter c,$(LIB)),$(ROOT)/src/picobootx.c $(ROOT)/src/picobootx_impl.c) \
-	$(ROOT)/src/picobootx_vendor.c
+	$(ROOT)/src/picobootx_tinyusb.c \
+	$(ROOT)/src/picobootx_tinyusb_control.c
 
 # The library files as lcov patterns rather than as paths, since lcov records
 # whatever absolute path the compiler saw.  Quoted, so the shell hands the
@@ -600,7 +609,7 @@ endif
 	     --output-file $(COV_DIR)/usb-$(LIB).info --rc branch_coverage=1 $(COV_IGNORE)
 	@# Merged, so a line one suite reaches counts however the other fares.  The
 	@# two share whichever of the library's C files this LIB builds, and only
-	@# the usb suite compiles picobootx_vendor.c at all.
+	@# the usb suite compiles picobootx_tinyusb.c at all.
 	lcov --add-tracefile $(COV_DIR)/core-$(LIB).info \
 	     --add-tracefile $(COV_DIR)/usb-$(LIB).info \
 	     --output-file $(COV_ALL) --rc branch_coverage=1 $(COV_IGNORE)

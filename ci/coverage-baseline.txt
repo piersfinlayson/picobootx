@@ -4,10 +4,11 @@
 #
 # The C library sits at 100.0 because test/Makefile gates it there
 # outright, on functions as well as lines.  A floor below 100.0 on
-# one of those three files means the gate has been let go.
+# one of those files means the gate has been let go.
 src/picobootx.c                              100.0
 src/picobootx_impl.c                         100.0
-src/picobootx_vendor.c                       100.0
+src/picobootx_tinyusb.c                      100.0
+src/picobootx_tinyusb_control.c              100.0
 rust/picobootx-embassy/src/device.rs         100.0
 rust/picobootx-embassy/src/fifo.rs           100.0
 rust/picobootx-embassy/src/transport.rs      100.0
@@ -22,4 +23,5 @@ rust/picobootx-rp2350/src/ops.rs             100.0
 rust/picobootx/src/ops.rs                    100.0
 rust/picobootx/src/state.rs                  100.0
 rust/picobootx/src/status.rs                 100.0
+rust/picobootx/src/transport.rs              100.0
 rust/picobootx/src/wire.rs                   100.0

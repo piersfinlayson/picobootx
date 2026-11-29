@@ -277,14 +277,23 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "picoboot"
-version = "0.2.5"
-source = "git+https://github.com/piersfinlayson/picoboot.git?branch=main#0e1b69016a019003917209bb7d63027eb52a3b61"
+version = "0.4.0"
+source = "git+https://github.com/piersfinlayson/picoboot.git?branch=main#b1f172be40427bf0b60197ee489d5b955e918ac3"
 dependencies = [
  "deku",
  "log",
+ "thiserror",
+]
+
+[[package]]
+name = "picoboot-nusb"
+version = "0.1.0"
+source = "git+https://github.com/piersfinlayson/picoboot.git?branch=main#b1f172be40427bf0b60197ee489d5b955e918ac3"
+dependencies = [
+ "log",
  "nusb",
+ "picoboot",
  "rustix",
- "serde",
  "thiserror",
 ]
 
@@ -293,6 +302,7 @@ name = "picobootx-interop"
 version = "0.1.0"
 dependencies = [
  "picoboot",
+ "picoboot-nusb",
  "tokio",
 ]
 
@@ -353,16 +363,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "serde"
-version = "1.0.229"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
-dependencies = [
- "serde_core",
- "serde_derive",
-]
 
 [[package]]
 name = "serde_core"

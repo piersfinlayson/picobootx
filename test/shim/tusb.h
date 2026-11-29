@@ -2,18 +2,16 @@
 //
 // MIT License
 
-// A host stand-in for the part of tinyusb's surface picobootx's core compiles
+// A host stand-in for the part of tinyusb's surface the core suite compiles
 // against.
 //
-// picobootx's core is nearly USB-stack agnostic: the bulk endpoints are reached
-// only through the picoboot_vendor_* API, which the harness implements itself.
-// The control endpoint is the exception.  picoboot_control_xfer_cb takes a
-// tinyusb SETUP packet, compares against tinyusb's request enumerations, and
-// answers through tud_control_xfer and tud_control_status.  Those are the only
-// tinyusb names the core uses, and they are reproduced here so a host build can
-// exercise the control path — which is where GET_COMMAND_STATUS, INTERFACE
-// RESET and the unstall protocol live, and therefore where a large part of what
-// the suite has to pin lives too.
+// picobootx's core includes nothing from tinyusb.  Its control requests are
+// answered by picobootx_tinyusb_control.c, which takes a tinyusb SETUP packet,
+// compares against tinyusb's request enumerations, and answers through
+// tud_control_xfer and tud_control_status.  Those names are reproduced here so
+// a host build can exercise the control path — which is where
+// GET_COMMAND_STATUS, INTERFACE RESET and the unstall protocol are reached,
+// and therefore where a large part of what the suite has to pin is.
 //
 // The declarations below match tinyusb's byte for byte and value for value.
 // Nothing else from tinyusb is reproduced, and nothing here is a redefinition
@@ -118,9 +116,9 @@ _Static_assert(sizeof(tusb_control_request_t) == 8u,
 
 // tusb_types.h: the nine-byte interface descriptor, and the result a completed
 // endpoint transfer is reported with.  Neither is used by picobootx's core —
-// they are here because picobootx_vendor.h declares the tinyusb class-driver
-// hooks that take them, and that header is included for the picoboot_vendor_*
-// API alongside them.
+// they are here because picobootx_tinyusb.h declares the tinyusb class-driver
+// hooks that take them, and that header is included for picoboot_tinyusb
+// alongside them.
 typedef struct TU_ATTR_PACKED {
     uint8_t bLength;
     uint8_t bDescriptorType;

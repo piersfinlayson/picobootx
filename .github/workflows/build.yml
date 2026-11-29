@@ -11,7 +11,7 @@ jobs:
   # part, so nothing else can see it.
   #
   # The tinyusb example is the C's: the only build that exercises
-  # picobootx_vendor.c and the linker placement its flash erase needs.  The
+  # picobootx_tinyusb.c and the linker placement its flash erase needs.  The
   # embassy example is the Rust's counterpart, and the only build that links
   # picobootx-embassy against a real USB stack for the part.
   # ci/ramfunc-probe is the Rust's, a cortex-m-rt program that calls
@@ -260,11 +260,11 @@ jobs:
   # How much of the library the suites reach, in both languages, merged.
   #
   # The C is gated outright: every line and every function of picobootx.c,
-  # picobootx_impl.c and picobootx_vendor.c, with the handful that defend an
-  # invariant already established marked unreachable in the source.  So a new
-  # line nothing reaches fails here, and so does dropping the only test that
-  # reached an existing one.  Branches are printed but not gated, since gcc and
-  # llvm-cov disagree on what one is.
+  # picobootx_impl.c, picobootx_tinyusb.c and picobootx_tinyusb_control.c, with
+  # the handful that defend an invariant already established marked unreachable
+  # in the source.  So a new line nothing reaches fails here, and so does
+  # dropping the only test that reached an existing one.  Branches are printed
+  # but not gated, since gcc and llvm-cov disagree on what one is.
   #
   # The Rust is gated against the per-file floors in ci/coverage-baseline.txt,
   # which may go up and not down.  Those floors are raised from this job's

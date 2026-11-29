@@ -379,9 +379,10 @@ pb_status_t picoboot_default_get_info_prepare(
 // whole answer is declined — nothing is written and zero reported.
 //
 // So the transmit FIFO has to hold a whole answer, PICOBOOT_SYS_INFO_MAX_BYTES
-// of it, since the room the library offers is bounded by that FIFO.  A build
-// whose CFG_TUD_PICOBOOT_TX_BUFSIZE is smaller is refused by a _Static_assert in
-// picobootx_impl.c rather than left to hang on the wire.
+// of it, since the room the library offers is bounded by that FIFO.  Under
+// tinyusb, a build whose CFG_TUD_PICOBOOT_TX_BUFSIZE is smaller fails a
+// _Static_assert in picobootx_tinyusb.c rather than hanging on the wire.  A
+// transport of another kind requires the same room on its transmit side.
 //
 // An integrator who cannot give it that much writes get_info themselves and
 // serves the answer in pieces.  Every callback is handed the ctx passed to

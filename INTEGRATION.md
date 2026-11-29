@@ -14,17 +14,21 @@ Steps:
 4. Initialise picobootx
 5. Call the picoboot task function regularly in your main loop
 6. Call picobootx's USB event callbacks from the appropriate places in your application
+6a. Serve another transport as well (optional)
 7. Add picobootx's files to your build system
 8. Place the `.ramfunc` section in RAM, and copy it at startup
 9. Build and run
 
 ## 1. Include the Header
 
-Include the picobootx header file in your code:
+Include the picobootx header, and the tinyusb transport's, in your code:
 
 ```c
 #include "picobootx.h"
+#include "picobootx_tinyusb.h"
 ```
+
+`picobootx.h` doesn't include anything from tinyusb.  `picobootx_tinyusb.h` includes `tusb.h`.
 
 ## 2. Protocol Handling
 
@@ -49,6 +53,9 @@ static const picoboot_ops_t picoboot_ops = {
     .otp_write          = picoboot_default_otp_write,
     .get_info_prepare   = picoboot_default_get_info_prepare,
     .get_info           = picoboot_default_get_info,
+    .flash_page_write   = picoboot_default_flash_page_write,
+    .flash_erase_prepare = picoboot_default_flash_erase_prepare,
+    .flash_erase        = picoboot_default_flash_erase,
 };
 ```
 
@@ -67,29 +74,44 @@ static uint32_t picoboot_state_buf[PICOBOOT_STATE_SIZE / 4];
 #define picoboot_state ((pb_state_block_t *)picoboot_state_buf)
 ```
 
+Flash writes also require a shared block, which holds the 256-byte flash write buffer:
+
+```c
+static uint32_t picoboot_shared_buf[PICOBOOT_SHARED_SIZE / 4];
+#define picoboot_shared ((pb_shared_t *)picoboot_shared_buf)
+
+static uint8_t flash_write_buf[256] __attribute__((aligned(4)));
+```
+
 ## 4. Initialise picobootx
 
-In main, or elsewhere, but before picobootx is used, call `picoboot_init`, passing in:
-- your operations struct
+In main, or elsewhere, but before picobootx is used and before `tusb_init`, call `picoboot_shared_init` and `picoboot_init`.
+
+`picoboot_shared_init` takes:
+- the pointer to the shared block
+- optional pointer to the 256 byte buffer for flash write support (NULL if flash writes are not supported).  The boot ROM reads it with flash out of execute-in-place, so it must not be in flash or in PSRAM, which answers through the same interface.  picobootx doesn't check where it is.
+
+`picoboot_init` takes:
 - the pointer to picobootx's state block
+- the transport, `&picoboot_tinyusb` for tinyusb
+- optional pointer to the shared block (NULL leaves flash writes unsupported)
+- your operations struct
 - optional pointer to custom protocol support (NULL if not used) - see [Custom Commands](#4a-custom-commands-optional)
-- optional pointer to 256 byte buffer for flash/OTP write support (NULL if those operations are not supported).  The boot ROM reads it with flash out of execute-in-place, so it must not be in flash or in PSRAM, which answers through the same interface.  Where else it goes is yours, and picobootx does not check it.
-- the USB port number that picobootx should use, from tusb_configh.h (for RP2350 this is always 0)
-- the endpoint number to use for the picoboot OUT endpoint (must be a valid EP OUT endpoint that is not used for other purposes in your application)
-- the endpoint number to use for the picoboot IN endpoint (must be a valid EP IN endpoint that is not used for other purposes in your application)
 - optional pointer to custom context to be passed to protocol support functions (NULL if not required, e.g. because your protocol support functions don't need any context).
+
+The tinyusb transport reads its endpoint addresses from the descriptor tinyusb opens it with.
 
 Example:
 
 ```c
+picoboot_shared_init(picoboot_shared, flash_write_buf);
+
 picoboot_init(
     picoboot_state,
+    &picoboot_tinyusb,      // Served over tinyusb
+    picoboot_shared,        // Flash write buffer
     &picoboot_ops,
     NULL,                   // No custom protocol support
-    NULL,                   // Flash/OTP write not supported
-    BOARD_TUD_RHPORT,       // Always 0 on RP2350
-    EPNUM_PICOBOOTX_OUT,    // EP OUT
-    EPNUM_PICOBOOTX_IN,     // EP IN
     NULL                    // No custom context needed
 );
 ```
@@ -98,7 +120,7 @@ picoboot_init(
 
 The PICOBOOT command header carries a magic value, and picobootx dispatches any command whose magic matches your own to you instead of handling it itself.  That gives you a command ID space entirely separate from PICOBOOT's, with no risk of colliding with it now or in future.
 
-Supply a `picoboot_custom_ops_t` to `picoboot_init` (the third argument, `NULL` above):
+Supply a `picoboot_custom_ops_t` to `picoboot_init` (the fifth argument, `NULL` above):
 
 ```c
 static pb_status_t my_dispatch(
@@ -140,9 +162,10 @@ while (1) {
 picobootx requires notification of certain USB events, in particular:
 1. Received data on the picoboot OUT endpoint
 2. Transmission complete on the picoboot IN endpoint
-3. Control requests to the picoboot interface
+3. A bus reset, a detach, or a change of configuration
+4. Control requests to the picoboot interface
 
-The first two of these are provided with you implementing `app_picoboot_rx_cb()` and `app_picoboot_tx_cb()` respectively.  All your code needs to do is call the appropriate picobootx function from these callbacks with picobootx state.
+For the first three, implement `app_picoboot_rx_cb()`, `app_picoboot_tx_cb()` and `app_picoboot_reset_cb()`.  Each calls the matching picobootx function with picobootx's state.
 
 This is shown in the following example:
 
@@ -153,7 +176,12 @@ void app_picoboot_rx_cb(uint32_t available_bytes) {
 void app_picoboot_tx_cb(uint32_t sent_bytes) {
     picoboot_tx_cb(picoboot_state, sent_bytes);
 }
+void app_picoboot_reset_cb(void) {
+    picoboot_reset(picoboot_state);
+}
 ```
+
+A host that has disconnected can't send INTERFACE_RESET.  The reset callback returns the instance to waiting for a command.
 
 Your application must also implement the appropriate control request handler for your tinyusb stack and call `picoboot_control_xfer_cb()` from it.  For tinyusb this might look like this:
 
@@ -175,6 +203,34 @@ bool tud_vendor_control_xfer_cb(
     return false;
 }
 ```
+
+## 6a. Another Transport (optional)
+
+One build can serve PICOBOOT over more than one transport, for example USB and I2C.  Each transport has its own state block and its own call to `picoboot_init`, and they share one shared block.  One command runs at a time across them: a command arriving while another instance has one in progress fails with `PB_STATUS_INVALID_STATE`.
+
+A transport implements the functions in `picoboot_transport_t`.  The context passed to `picoboot_init` is the address of the first word of the transport's own context, and that word holds the address of its table:
+
+```c
+typedef struct {
+    const picoboot_transport_t *table;  // must be first
+    // ... the transport's own state
+} my_transport_t;
+
+static my_transport_t my_transport = { .table = &my_table };
+
+picoboot_init(my_state, &my_transport.table, picoboot_shared, &picoboot_ops,
+              NULL, NULL);
+```
+
+Each function is passed that context and casts it back to `my_transport_t *`.
+
+A transport without acknowledgements leaves `send_ack` NULL.  A command then completes as soon as it has run, and a device-to-host transfer as soon as the host has the last byte.  A transport that doesn't halt leaves `is_stalled` and `set_stalled` NULL.  After a failure the status is set, both queues are discarded and the next command is taken.
+
+The transport calls `picoboot_status` to report the status, and `picoboot_reset` to reset the instance.  A reset abandons any command in progress and releases the lock, so a transport whose host can go away mid-command resets its instance when that happens.
+
+A device that can tell a host has stopped part way through a command, for example after a period with no transfer in either direction, calls `picoboot_abort`.  It ends the command as failed, or as succeeded where the command sends data to the host and the host already has all of it, and releases the lock, so the next command from any instance can run.  picobootx doesn't have a clock, so when to call it is up to the application.
+
+Call `picoboot_task` for every instance.  Call every picobootx function, for every instance, from the same thread, for example the main loop rather than an interrupt handler.
 
 ## 7. Build System
 

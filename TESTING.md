@@ -11,16 +11,19 @@ suites need a C compiler and make, and run on macOS and Linux:
 make test
 ```
 
-The **core** suite drives [picobootx.c](src/picobootx.c) and
-[picobootx_impl.c](src/picobootx_impl.c) through a stand-in for the USB
-transport.  It covers command framing, the stall and unstall protocol, packet
-boundaries, the device-to-host and host-to-device data phases, custom commands,
-what a transport that refuses or truncates a transfer gets, what an integrator's
-partial ops table does, how a bootrom routine that is absent or refuses is
-reported, and the picotool accommodations described under
+The **core** suite drives [picobootx.c](src/picobootx.c),
+[picobootx_impl.c](src/picobootx_impl.c) and
+[picobootx_tinyusb_control.c](src/picobootx_tinyusb_control.c) through a
+stand-in for the tinyusb transport, and a second instance on a transport
+without acknowledgements or halts, as I2C has.  It covers command
+framing, the stall and unstall protocol, packet boundaries, the device-to-host
+and host-to-device data phases, custom commands, what a transport that refuses
+or truncates a transfer gets, what an integrator's partial ops table does, how a
+bootrom routine that is absent or refuses is reported, the lock between two
+instances on one shared block, and the picotool accommodations described under
 [picotool/tinyusb Quirks](README.md#picotooltinyusb-quirks).
 
-The **usb** suite adds [picobootx_vendor.c](src/picobootx_vendor.c) and runs the
+The **usb** suite adds [picobootx_tinyusb.c](src/picobootx_tinyusb.c) and runs the
 lot against real tinyusb, pinned to a commit and built for a machine with no USB
 hardware.  A device controller and a model of a USB host stand in for the
 silicon and the bus, so a scenario says what a host did — enumerate, issue a

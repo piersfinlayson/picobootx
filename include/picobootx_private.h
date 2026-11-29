@@ -89,6 +89,7 @@ typedef enum {
     PB_STATE_AWAIT_ACK,   // IN data transfer complete; waiting for host's
                           // completion packet on OUT (IN-direction commands only)
     PB_STATE_STALLED,     // bulk endpoints stalled; awaiting GET_COMMAND_STATUS
+    PB_STATE_ERASE,       // FLASH_ERASE in progress, one block per task pass
 } pb_state_t;
 extern const char * const pb_state_to_str[];
 
@@ -168,6 +169,11 @@ typedef struct {
 } pb_otp_access_t;
 
 typedef struct {
+    uint32_t addr;               // next address to erase
+    uint32_t remaining;          // bytes left to erase
+} pb_erase_t;
+
+typedef struct {
     uint32_t addr;              // current write address, advances as data consumed
     uint32_t expected;          // total bytes expected from host
     uint32_t received;          // bytes received so far
@@ -179,24 +185,35 @@ typedef struct {
 // State block definition
 // ---------------------------------------------------------------------------
 
+struct pb_shared {
+    uint8_t                     *flash_write_buf; // NULL = WRITE to flash disabled
+    bool                         busy;            // an instance holds the lock
+    uint8_t                      reserved[3];
+};
+
 struct pb_state_block {
     // Configuration — set once at init, never modified
+    pb_tctx_t                    transport;       // 4 bytes
     const picoboot_ops_t        *ops;             // 4 bytes
     const picoboot_custom_ops_t *custom;          // 4 bytes
-    uint8_t                     *flash_write_buf; // 4 bytes; NULL = WRITE disabled
     void                        *ctx;             // 4 bytes
+    pb_shared_t                 *shared;          // 4 bytes.  NULL = no lock,
+                                                  // no flash write buffer
 
     // State machine
-    pb_state_t                   state;           // 4 bytes (enum)
+    uint8_t                      state;           // pb_state_t
 
-    // Minimal last-command state for GET_COMMAND_STATUS
-    uint32_t                     token;           // 4 bytes
-    uint8_t                      rhport;          // 1 byte
-    uint8_t                      ep_out;          // 1 byte
-    uint8_t                      ep_in;           // 1 byte
-    uint8_t                      cmd_id;          // 1 byte (completes word)
+    // Whether the fill has produced everything the transfer asked for.  The
+    // bytes are queued rather than taken then, so the pump waits on the wire
+    // instead of asking a finished fill for more.
+    bool                         data_in_filled;
 
-    // Status returned by GET_COMMAND_STATUS
+    // Whether this instance holds the shared block's lock.
+    bool                         holds_lock;
+    uint8_t                      reserved;
+
+    // Status returned by GET_COMMAND_STATUS.  Its token and cmd_id are the
+    // current command's, and are read from here while the command runs.
     picoboot_status_t            status;          // 16 bytes (packed struct)
 
     // Bytes of the current device->host transfer the host has still to be
@@ -204,12 +221,6 @@ struct pb_state_block {
     // more than this, so no fill can put more on the bulk pipe than the host
     // asked for.
     uint32_t                     data_in_remaining; // 4 bytes
-
-    // Whether the fill has produced everything the transfer asked for.  The
-    // bytes are queued rather than taken then, so the pump waits on the wire
-    // instead of asking a finished fill for more.
-    bool                         data_in_filled;    // 1 byte
-    uint8_t                      reserved[3];       // 3 bytes (completes word)
 
     // Per-command state — only one member is ever live at a time.  These are
     // mutually exclusive by command category: read/get_info/otp/write belong
@@ -220,23 +231,26 @@ struct pb_state_block {
         pb_in_get_info_t  get_info;     // 12 bytes
         pb_otp_access_t   otp;          //  8 bytes
         pb_out_write_t    write;        // 16 bytes
+        pb_erase_t        erase;        //  8 bytes
         picoboot_cmd_t    custom_cmd;   // 32 bytes (largest); the command being
                                         // served by picoboot_custom_ops_t.fill
     } xfer;                             // 32 bytes
 
 };
 
-// Verify PICOBOOT_STATE_SIZE matches the actual struct size.
-// If this fires, update PICOBOOT_STATE_SIZE in picoboot.h.
+// Verify PICOBOOT_STATE_SIZE and PICOBOOT_SHARED_SIZE match the structs.
+// If either fires, update the constant in picobootx.h.
 //
-// PICOBOOT_STATE_SIZE states how much an integrator allocates on the device,
-// where a pointer is four bytes.  A host test build has wider pointers, so the
-// block is larger there and the constant cannot describe it.  The constant is
-// the device's, so the check is the device's.  A host build sizes its own
+// The constants state how much an integrator allocates on the device, where a
+// pointer is four bytes.  A host test build has wider pointers, so the blocks
+// are larger there and the constants cannot describe them.  The constants are
+// the device's, so the checks are the device's.  A host build sizes its own
 // allocation from sizeof instead.
 #if !defined(PICOBOOTX_HOST_TEST)
 _Static_assert(sizeof(struct pb_state_block) == PICOBOOT_STATE_SIZE,
-               "PICOBOOT_STATE_SIZE in picoboot.h does not match sizeof(pb_state_block)");
+               "PICOBOOT_STATE_SIZE in picobootx.h does not match sizeof(pb_state_block)");
+_Static_assert(sizeof(struct pb_shared) == PICOBOOT_SHARED_SIZE,
+               "PICOBOOT_SHARED_SIZE in picobootx.h does not match sizeof(pb_shared)");
 #endif
 
 // ---------------------------------------------------------------------------

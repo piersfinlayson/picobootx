@@ -110,47 +110,27 @@ pub struct CCustomOps {
     pub fill: Option<FnFill>,
 }
 
-/// `tusb_control_request_t`, the eight-byte SETUP packet.
-#[repr(C, packed)]
-pub struct CControlRequest {
-    pub bm_request_type: u8,
-    pub b_request: u8,
-    pub w_value: u16,
-    pub w_index: u16,
-    pub w_length: u16,
-}
+/// `pb_tctx_t`: the address of the first word of a transport's context, which
+/// holds the address of its table.
+pub type CTctx = *const *const CTransport;
 
-// tinyusb's control stages.
-pub const CONTROL_STAGE_SETUP: u8 = 1;
-pub const CONTROL_STAGE_DATA: u8 = 2;
+type FnU32 = unsafe extern "C" fn(CTctx) -> u32;
+type FnVoid = unsafe extern "C" fn(CTctx);
+type FnBool = unsafe extern "C" fn(CTctx) -> bool;
 
-unsafe extern "C" {
-    // The transport, which the harness or the tinyusb vendor driver supplies.
-    pub fn picoboot_vendor_available() -> u32;
-    pub fn picoboot_vendor_read(buffer: *mut c_void, bufsize: u32) -> u32;
-    pub fn picoboot_vendor_read_clear();
-    pub fn picoboot_vendor_write(buffer: *const c_void, bufsize: u32) -> u32;
-    pub fn picoboot_vendor_write_available() -> u32;
-    pub fn picoboot_vendor_write_flush() -> u32;
-    pub fn picoboot_vendor_write_clear() -> bool;
-    pub fn picoboot_vendor_send_zlp() -> bool;
-    pub fn picoboot_vendor_is_endpoint_stalled(ep_addr: u8) -> bool;
-    pub fn picoboot_vendor_stall_endpoint(ep_addr: u8);
-    pub fn picoboot_vendor_unstall_endpoint(ep_addr: u8);
-
-    /// Stop taking packets from the host, and start again.
-    /// Whether anything queued for the host has still to reach it.
-    pub fn picoboot_vendor_write_pending() -> bool;
-
-    pub fn picoboot_vendor_read_pause();
-    pub fn picoboot_vendor_read_resume();
-
-    // The two control-transfer entry points picobootx.c answers through.
-    pub fn tud_control_xfer(
-        rhport: u8,
-        request: *const CControlRequest,
-        buffer: *mut c_void,
-        len: u16,
-    ) -> bool;
-    pub fn tud_control_status(rhport: u8, request: *const CControlRequest) -> bool;
+/// `picoboot_transport_t`.
+#[repr(C)]
+pub struct CTransport {
+    pub rx_available: Option<FnU32>,
+    pub rx_read: Option<unsafe extern "C" fn(CTctx, *mut c_void, u32) -> u32>,
+    pub rx_clear: Option<FnVoid>,
+    pub phase: Option<unsafe extern "C" fn(CTctx, u8)>,
+    pub tx_available: Option<FnU32>,
+    pub tx_write: Option<unsafe extern "C" fn(CTctx, *const c_void, u32) -> u32>,
+    pub tx_flush: Option<FnVoid>,
+    pub tx_clear: Option<FnVoid>,
+    pub tx_pending: Option<FnBool>,
+    pub send_ack: Option<FnBool>,
+    pub is_stalled: Option<FnBool>,
+    pub set_stalled: Option<unsafe extern "C" fn(CTctx, bool)>,
 }

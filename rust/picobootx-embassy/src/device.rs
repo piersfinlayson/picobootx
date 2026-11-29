@@ -13,9 +13,8 @@ use embassy_usb::control::{InResponse, OutResponse, Request as UsbRequest};
 use embassy_usb::control::{Recipient as UsbRecipient, RequestType as UsbRequestType};
 use embassy_usb_driver::{Direction as UsbDirection, EndpointIn, EndpointOut};
 
-use picobootx::wire::FLASH_PAGE_SIZE;
-use picobootx::{Control, Custom, Endpoints, Ops, REQUEST_INTERFACE_RESET};
-use picobootx::{Recipient, Request, RequestType, Stage};
+use picobootx::{Custom, Endpoints, Ops, Phase, Shared, Transport};
+use picobootx::{REQUEST_GET_CMD_STATUS, REQUEST_INTERFACE_RESET};
 
 use crate::endpoint::EndpointControl;
 use crate::transport::Xport;
@@ -129,8 +128,8 @@ enum Action {
 impl<'a, O: Ops, C: Custom, E: EndpointControl> PicobootClass<'a, O, C, E> {
     /// Start, with what this device does and where its bulk endpoints are.
     ///
-    /// `ops` and `custom` are the protocol's, and mean what
-    /// `picobootx::Picoboot::new` says they mean — `flash_page` included.
+    /// `ops`, `custom` and `shared` are the protocol's, and mean what
+    /// `picobootx::Picoboot::new` says they mean.
     ///
     /// `endpoints` are the two bulk addresses as the descriptor gives them,
     /// `max_packet_size` is what both were allocated with — at most
@@ -147,7 +146,7 @@ impl<'a, O: Ops, C: Custom, E: EndpointControl> PicobootClass<'a, O, C, E> {
     pub fn new(
         ops: O,
         custom: C,
-        flash_page: Option<&'a mut [u8; FLASH_PAGE_SIZE]>,
+        shared: Option<&'a Shared<'a>>,
         endpoints: Endpoints,
         max_packet_size: u16,
         ep_control: E,
@@ -155,7 +154,7 @@ impl<'a, O: Ops, C: Custom, E: EndpointControl> PicobootClass<'a, O, C, E> {
         let (out, r#in) = (endpoints.out, endpoints.r#in);
         Self {
             inner: RefCell::new(Inner {
-                core: picobootx::Picoboot::new(ops, custom, flash_page, endpoints),
+                core: picobootx::Picoboot::new(ops, custom, shared),
                 xport: Xport::new(ep_control, out, r#in, max_packet_size),
                 waker: None,
                 epoch: 0,
@@ -196,7 +195,16 @@ impl<'a, O: Ops, C: Custom, E: EndpointControl> PicobootClass<'a, O, C, E> {
                 .max_packet_size
                 .min(r#in.max_packet_size)
                 .min(PACKET_LEN as u16);
-            self.lock(|i| i.xport.adopt(out.addr.into(), r#in.addr.into(), mps));
+            self.lock(|i| {
+                i.xport.adopt(out.addr.into(), r#in.addr.into(), mps);
+                // No command has been taken yet, so the host may send one.
+                // Clearing the NAK also clears the RP2350's EP_ABORT_DONE,
+                // which survives a restart without a chip reset, since
+                // embassy-rp's Driver::new writes it with zero and it is cleared
+                // by writing one.  Left set, the first NAK would not wait for
+                // a transaction in progress.
+                i.xport.phase(Phase::Command);
+            });
         }
 
         let mut packet = [0u8; PACKET_LEN];
@@ -299,6 +307,16 @@ impl<'a, O: Ops, C: Custom, E: EndpointControl> PicobootClass<'a, O, C, E> {
         self.lock(|i| i.last_collection)
     }
 
+    /// Aborts the command in progress, for example when its host has stopped
+    /// responding, so the next command, from this host or another, can run.
+    ///
+    /// What happens to the command is [`picobootx::Picoboot::abort`]'s.  A
+    /// command that fails halts both endpoints, and the host recovers as from
+    /// any failed command.
+    pub fn abort(&self) {
+        self.lock(|i| i.core.abort(&mut i.xport));
+    }
+
     /// What the protocol and its queues are doing, for a device that wants to
     /// report it.
     ///
@@ -311,8 +329,8 @@ impl<'a, O: Ops, C: Custom, E: EndpointControl> PicobootClass<'a, O, C, E> {
                 state: i.core.state(),
                 rx_len: rx_len as u16,
                 tx_len: tx_len as u16,
-                halted_out: i.xport.halted_dir(picobootx::Direction::Out),
-                halted_in: i.xport.halted_dir(picobootx::Direction::In),
+                halted_out: i.xport.halted_dir(UsbDirection::Out),
+                halted_in: i.xport.halted_dir(UsbDirection::In),
                 in_flight: i.xport.in_flight(),
             }
         })
@@ -386,59 +404,64 @@ pub struct ControlHandler<'p, 'a, O: Ops, C: Custom, E: EndpointControl> {
 impl<O: Ops, C: Custom, E: EndpointControl> Handler for ControlHandler<'_, '_, O, C, E> {
     fn control_out(&mut self, req: UsbRequest, data: &[u8]) -> Option<OutResponse> {
         let _ = data;
-        let req = translate(req);
+        let request = picoboot_request(&req)?;
         self.dev.lock(|i| {
-            let handled = !matches!(
-                i.core.on_control(&mut i.xport, &req, Stage::Setup),
-                Control::NotHandled
-            );
-            if !handled {
-                return None;
+            if request == REQUEST_GET_CMD_STATUS {
+                // Asked without a data stage to answer in.  The status is
+                // still read, since reading it is what reports a halt with no
+                // reason.
+                let _ = i.core.status(&mut i.xport);
+                return;
             }
+
+            // Read before the reset unhalts both endpoints, which is when it
+            // stops being readable.
+            let cleared = i.xport.cleared();
+
+            i.core.reset(&mut i.xport);
 
             // INTERFACE RESET is where the endpoints are put back, and this is
             // the only place a device serving picoboot under embassy-usb hears
             // that a halt has been cleared.  embassy-usb answers
             // CLEAR_FEATURE(ENDPOINT_HALT) itself and tells no handler about
             // it, so the resync a cleared halt calls for goes here, where the
-            // request that always follows it arrives.  A host also sends
-            // INTERFACE RESET to begin a session, with nothing halted, which is
-            // why resync puts back only what picoboot halted.
-            if is_interface_reset(&req) {
-                i.xport.resync();
-                // A packet armed for a host that stopped collecting it is
-                // delivered to whoever reads next, one command behind, and a
-                // reset is a host asking not to be in that position.  The
-                // queues are emptied by the unhalt above, which reaches only
-                // what the protocol holds - this is the one the controller
-                // holds.  The epoch goes with it, since the task waiting for
-                // that packet must hear that it will not be taken rather than
-                // read it going away as the host having taken it.
-                i.xport.retract_in();
-                i.ending = Ending::Withdrawn;
-                i.epoch = i.epoch.wrapping_add(1);
-                wake(&mut i.waker);
-            }
-            Some(OutResponse::Accepted)
-        })
+            // request that always follows it arrives.  A host may also send
+            // INTERFACE RESET without clearing a halt, and then its toggles
+            // haven't moved, so only a halt the host cleared is resynced.  A
+            // host also sends INTERFACE RESET to begin a session, with nothing
+            // halted, which is why resync puts back only what picoboot halted.
+            i.xport.resync(cleared);
+            // A packet armed for a host that stopped collecting it is
+            // delivered to whoever reads next, one command behind, and a
+            // reset is a host asking not to be in that position.  The queues
+            // are emptied by the reset above, which reaches only what the
+            // protocol holds - this is the one the controller holds.  The
+            // epoch goes with it, since the task waiting for that packet must
+            // hear that it will not be taken rather than read it going away
+            // as the host having taken it.
+            i.xport.retract_in();
+            i.ending = Ending::Withdrawn;
+            i.epoch = i.epoch.wrapping_add(1);
+            wake(&mut i.waker);
+        });
+        Some(OutResponse::Accepted)
     }
 
     fn control_in<'r>(&'r mut self, req: UsbRequest, buf: &'r mut [u8]) -> Option<InResponse<'r>> {
-        let req = translate(req);
-        // The reply borrows the protocol's own storage, which is lent out only
-        // for as long as this call holds it, so it is copied into the buffer
-        // embassy-usb offers rather than handed back by reference.
-        let len = self.dev.lock(
-            |i| match i.core.on_control(&mut i.xport, &req, Stage::Setup) {
-                Control::NotHandled => None,
-                Control::Ack => Some(0),
-                Control::Reply(reply) => {
-                    let n = reply.len().min(buf.len());
-                    buf[..n].copy_from_slice(&reply[..n]);
-                    Some(n)
-                }
-            },
-        )?;
+        let request = picoboot_request(&req)?;
+        // The status is the protocol's own storage, lent out only for as long
+        // as this call holds it, so it is copied into the buffer embassy-usb
+        // offers rather than handed back by reference.
+        let len = self.dev.lock(|i| {
+            if request == REQUEST_INTERFACE_RESET {
+                i.core.reset(&mut i.xport);
+                return 0;
+            }
+            let status = i.core.status(&mut i.xport);
+            let n = status.len().min(buf.len());
+            buf[..n].copy_from_slice(&status[..n]);
+            n
+        });
         Some(InResponse::Accepted(&buf[..len]))
     }
 
@@ -451,8 +474,7 @@ impl<O: Ops, C: Custom, E: EndpointControl> Handler for ControlHandler<'_, '_, O
     fn reset(&mut self) {
         self.dev.lock(|i| {
             i.xport.clear();
-            i.core
-                .on_control(&mut i.xport, &INTERFACE_RESET, Stage::Setup);
+            i.core.reset(&mut i.xport);
             i.ending = Ending::Gone;
             i.epoch = i.epoch.wrapping_add(1);
             wake(&mut i.waker);
@@ -460,11 +482,14 @@ impl<O: Ops, C: Custom, E: EndpointControl> Handler for ControlHandler<'_, '_, O
     }
 
     // Power off the bus, which is the other way a packet already armed stops
-    // being one any host will take.  The protocol is left where it was: the
-    // reset that follows the bus coming back is what puts it to Idle.
+    // being one any host will take.  A host that has gone can't send INTERFACE
+    // RESET, so the protocol is reset here too, which releases the lock
+    // another instance on the same `Shared` may be waiting on.
     fn enabled(&mut self, enabled: bool) {
         if !enabled {
             self.dev.lock(|i| {
+                i.xport.clear();
+                i.core.reset(&mut i.xport);
                 i.ending = Ending::Gone;
                 i.epoch = i.epoch.wrapping_add(1);
             });
@@ -493,47 +518,18 @@ fn wake(waker: &mut Option<Waker>) {
     }
 }
 
-// picoboot's INTERFACE RESET, as the host sends it.
-const INTERFACE_RESET: Request = Request {
-    request_type: RequestType::Vendor,
-    recipient: Recipient::Interface,
-    dir_in: false,
-    request: REQUEST_INTERFACE_RESET,
-    value: 0,
-    index: 0,
-    length: 0,
-};
-
-fn is_interface_reset(req: &Request) -> bool {
-    req.request == REQUEST_INTERFACE_RESET
-        && req.recipient == Recipient::Interface
-        && matches!(req.request_type, RequestType::Vendor | RequestType::Class)
-}
-
-// embassy-usb's request, in the terms picobootx states its own in.
-//
-// Only the setup stage exists here.  embassy-usb calls a handler once per
-// request with the data stage already moved, and answers the status stage
-// itself, so neither of the other two stages picobootx knows about is
-// something this crate is in a position to report.
-fn translate(req: UsbRequest) -> Request {
-    Request {
-        request_type: match req.request_type {
-            UsbRequestType::Standard => RequestType::Standard,
-            UsbRequestType::Class => RequestType::Class,
-            UsbRequestType::Vendor => RequestType::Vendor,
-            UsbRequestType::Reserved => RequestType::Other(UsbRequestType::Reserved as u8),
-        },
-        recipient: match req.recipient {
-            UsbRecipient::Device => Recipient::Device,
-            UsbRecipient::Interface => Recipient::Interface,
-            UsbRecipient::Endpoint => Recipient::Endpoint,
-            UsbRecipient::Other | UsbRecipient::Reserved => Recipient::Other,
-        },
-        dir_in: req.direction == UsbDirection::In,
-        request: req.request,
-        value: req.value,
-        index: req.index,
-        length: req.length,
-    }
+// Which of picoboot's two control requests this is, if either.  They are vendor
+// requests, and class requests to the interface are taken too, as the C
+// library takes them.
+fn picoboot_request(req: &UsbRequest) -> Option<u8> {
+    let ours = req.recipient == UsbRecipient::Interface
+        && matches!(
+            req.request_type,
+            UsbRequestType::Vendor | UsbRequestType::Class
+        )
+        && matches!(
+            req.request,
+            REQUEST_INTERFACE_RESET | REQUEST_GET_CMD_STATUS
+        );
+    ours.then_some(req.request)
 }

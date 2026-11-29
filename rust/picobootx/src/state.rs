@@ -5,13 +5,13 @@
 //! The protocol: framing, the state machine, the command table, and dispatch
 //! of the integrator's own commands.
 
-use crate::control::{Control, Recipient, Request, RequestType, Stage};
-use crate::control::{REQUEST_GET_CMD_STATUS, REQUEST_INTERFACE_RESET};
+use core::cell::{Cell, RefCell, RefMut};
+
 use crate::ops::{Custom, Ecc, Exclusive, Filled, Info, Ops, Reboot, Target};
-use crate::transport::{Direction, Transport};
+use crate::transport::{Phase, Transport};
 use crate::wire::{
-    CMD_LEN, Command, DIR_IN, FLASH_PAGE_SIZE, GET_INFO_MAX_LEN, INFO_MAX_ANSWER_WORDS, MAGIC,
-    StatusBlock,
+    CMD_LEN, Command, DIR_IN, FLASH_BLOCK_SIZE, FLASH_PAGE_SIZE, FLASH_SECTOR_SIZE,
+    GET_INFO_MAX_LEN, INFO_MAX_ANSWER_WORDS, MAGIC, STATUS_LEN, StatusBlock,
 };
 use crate::{Result, Status};
 
@@ -40,6 +40,8 @@ pub enum State {
     AwaitAck = 5,
     /// Both endpoints halted, waiting to be asked why.
     Stalled = 6,
+    /// Erasing flash, one block per poll.
+    Erase = 7,
 }
 
 impl TryFrom<u8> for State {
@@ -60,6 +62,7 @@ impl TryFrom<u8> for State {
             4 => Ok(Self::AwaitZlp),
             5 => Ok(Self::AwaitAck),
             6 => Ok(Self::Stalled),
+            7 => Ok(Self::Erase),
             other => Err(other),
         }
     }
@@ -199,6 +202,42 @@ enum Xfer {
     Custom(Command),
 }
 
+/// What every instance on one device shares: the flash write page and the lock
+/// that lets one command run at a time across them.
+///
+/// A command arriving while another instance using the same `Shared` has one
+/// in progress fails with `Status::InvalidState`.  The lock is taken when an
+/// instance reads a command, and released when that command stops being in
+/// progress: it completes, it fails, or [`Picoboot::reset`] is called.
+///
+/// Not `Sync`.  Every instance borrowing one is driven from the same thread.
+pub struct Shared<'a> {
+    page: RefCell<Option<&'a mut [u8; FLASH_PAGE_SIZE]>>,
+    busy: Cell<bool>,
+}
+
+impl<'a> Shared<'a> {
+    /// `page` is the page a flash `WRITE` is accumulated into.  Without one, a
+    /// `WRITE` to somewhere `Ops::write_prepare` calls `Target::Flash` is
+    /// refused with `Status::NotPermitted`.  Writes to memory and to OTP do not
+    /// use it.
+    #[must_use]
+    pub const fn new(page: Option<&'a mut [u8; FLASH_PAGE_SIZE]>) -> Self {
+        Self {
+            page: RefCell::new(page),
+            busy: Cell::new(false),
+        }
+    }
+
+    fn has_page(&self) -> bool {
+        self.page.borrow().is_some()
+    }
+
+    fn page(&self) -> Option<RefMut<'_, [u8; FLASH_PAGE_SIZE]>> {
+        RefMut::filter_map(self.page.borrow_mut(), |p| p.as_deref_mut()).ok()
+    }
+}
+
 /// The protocol, driven by whatever calls `poll`.
 ///
 /// Owns the integrator's operations and, if there are any, the integrator's own
@@ -207,11 +246,11 @@ enum Xfer {
 pub struct Picoboot<'a, O: Ops, C: Custom = crate::ops::NoCustom> {
     ops: O,
     custom: C,
-    flash_page: Option<&'a mut [u8; FLASH_PAGE_SIZE]>,
-    endpoints: Endpoints,
+    shared: Option<&'a Shared<'a>>,
+    // Whether this instance holds the shared lock.
+    holds_lock: bool,
     state: State,
-    token: u32,
-    cmd_id: u8,
+    // The current command's token and identifier are the status block's.
     status: StatusBlock,
     xfer: Xfer,
     // Bytes of the current device to host transfer the host has still to be
@@ -224,34 +263,30 @@ pub struct Picoboot<'a, O: Ops, C: Custom = crate::ops::NoCustom> {
     /// bytes are queued rather than taken then, so the pump waits on the wire
     /// instead of asking a finished fill for more.
     data_in_filled: bool,
+
+    // A FLASH_ERASE's next address and the bytes it has left.
+    erase_addr: u32,
+    erase_remaining: u32,
 }
 
 impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
-    /// Start, with the operations this device serves and where its bulk
-    /// endpoints are.
+    /// Start, with the operations this device serves.
     ///
-    /// `flash_page` is the page a flash `WRITE` is accumulated into.  Without
-    /// one, a `WRITE` to somewhere `Ops::write_prepare` calls `Target::Flash`
-    /// is refused with `Status::NotPermitted`.  Writes to memory and to OTP do
-    /// not use it.
-    pub fn new(
-        ops: O,
-        custom: C,
-        flash_page: Option<&'a mut [u8; FLASH_PAGE_SIZE]>,
-        endpoints: Endpoints,
-    ) -> Self {
+    /// `shared` is the device's [`Shared`].  Without one, this instance has no
+    /// flash write page and takes no part in the lock.
+    pub fn new(ops: O, custom: C, shared: Option<&'a Shared<'a>>) -> Self {
         Self {
             ops,
             custom,
-            flash_page,
-            endpoints,
+            shared,
+            holds_lock: false,
             state: State::Idle,
-            token: 0,
-            cmd_id: 0,
             status: StatusBlock::new(),
             xfer: Xfer::None,
             data_in_remaining: 0,
             data_in_filled: false,
+            erase_addr: 0,
+            erase_remaining: 0,
         }
     }
 
@@ -276,15 +311,25 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
     // -----------------------------------------------------------------
 
     fn set_status(&mut self, code: Status, in_progress: bool) {
-        self.status.set(self.token, code, self.cmd_id, in_progress);
+        self.status.set(code, in_progress);
+        // The lock is for the command in progress, so it goes when that does.
+        if !in_progress
+            && core::mem::take(&mut self.holds_lock)
+            && let Some(shared) = self.shared
+        {
+            shared.busy.set(false);
+        }
+    }
+
+    fn cmd_id(&self) -> u8 {
+        self.status.cmd_id()
     }
 
     // Adopt a command as the one being worked on.  GET_COMMAND_STATUS has to
     // answer for a command that is still running as well as one that has
     // finished, so the block names this one from the moment it arrives.
     fn begin(&mut self, cmd: &Command) {
-        self.token = cmd.token;
-        self.cmd_id = cmd.cmd_id;
+        self.status.begin(cmd.token, cmd.cmd_id);
         self.set_status(Status::Ok, true);
     }
 
@@ -298,22 +343,50 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
         if matches!(new_state, State::DataIn | State::CustomIn) {
             self.data_in_filled = false;
         }
-        t.set_rx_paused(matches!(new_state, State::DataIn | State::CustomIn));
+        t.phase(match new_state {
+            State::DataIn | State::CustomIn => Phase::In,
+            State::DataOut | State::AwaitAck => Phase::Out,
+            State::Erase => Phase::Closed,
+            State::Idle | State::AwaitZlp | State::Stalled => Phase::Command,
+        });
     }
 
+    // A transport that doesn't halt reports the failure in the status alone.
+    // Both queues are dropped, as a halt drops them, and the next command is
+    // taken.
     fn stall<T: Transport>(&mut self, t: &mut T, code: Status) {
         self.set_status(code, false);
-        t.set_stalled(Direction::Out, true);
-        t.set_stalled(Direction::In, true);
-        self.status.set_in_progress(false);
-        self.set_state(t, State::Stalled);
+        if t.halts() {
+            t.set_stalled(true);
+            self.set_state(t, State::Stalled);
+        } else {
+            t.rx_clear();
+            t.tx_clear();
+            self.set_state(t, State::Idle);
+        }
     }
 
     fn ack<T: Transport>(&mut self, t: &mut T) {
         self.set_status(Status::Ok, false);
+        if !t.acks() {
+            self.set_state(t, State::Idle);
+            return;
+        }
         self.set_state(t, State::AwaitZlp);
         if !t.send_ack() {
             self.stall(t, Status::UnknownError);
+        }
+    }
+
+    // The host has every byte of a device-to-host transfer.  Over a transport
+    // that acknowledges, the command completes when the host's acknowledgement
+    // arrives.  Over one that doesn't, it completes now.
+    fn data_in_sent<T: Transport>(&mut self, t: &mut T) {
+        if t.acks() {
+            self.set_state(t, State::AwaitAck);
+        } else {
+            self.set_status(Status::Ok, false);
+            self.set_state(t, State::Idle);
         }
     }
 
@@ -358,6 +431,7 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
             State::Idle => self.task_idle(t),
             State::DataIn | State::CustomIn => self.task_data_in(t),
             State::DataOut => self.task_data_out(t),
+            State::Erase => self.task_erase(t),
             State::AwaitZlp | State::AwaitAck | State::Stalled => {}
         }
     }
@@ -376,7 +450,7 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
         // One command at a time, the way the RP2350 boot ROM takes them.
         // Emptying the queue is what lets the transport take another, so the
         // close comes first and the state this command lands in opens it.
-        t.set_rx_paused(true);
+        t.phase(Phase::Closed);
 
         let mut buf = [0u8; CMD_LEN];
         let n = t.rx_read(&mut buf);
@@ -393,6 +467,19 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
             return;
             // LCOV_UNREACHABLE_STOP
         };
+
+        // One command at a time across every instance sharing the block.  The
+        // command is still adopted, so the status this instance reports
+        // identifies it.
+        if let Some(shared) = self.shared {
+            if shared.busy.get() {
+                self.begin(&cmd);
+                self.stall(t, Status::InvalidState);
+                return;
+            }
+            shared.busy.set(true);
+            self.holds_lock = true;
+        }
 
         if cmd.magic == MAGIC {
             self.dispatch(t, &cmd);
@@ -482,15 +569,42 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
         }
     }
 
+    // Erased a block per poll, so the transport is served between blocks and
+    // a host can read the status of an erase in progress.
     fn action_async<T: Transport>(&mut self, t: &mut T, cmd: &Command) {
         let (addr, size) = (cmd.arg_u32(0), cmd.arg_u32(4));
-        let r = self
-            .ops
-            .flash_erase_prepare(addr, size)
-            .and_then(|()| self.ops.flash_erase(addr, size));
-        match r {
-            Ok(()) => self.ack(t),
-            Err(e) => self.stall(t, e),
+        if let Err(e) = self.ops.flash_erase_prepare(addr, size) {
+            self.stall(t, e);
+        } else if size == 0 {
+            self.ack(t);
+        } else {
+            self.erase_addr = addr;
+            self.erase_remaining = size;
+            self.set_state(t, State::Erase);
+        }
+    }
+
+    // One block of a FLASH_ERASE: a 64 KB block where the next address is
+    // aligned to one and the range covers it, otherwise what is left of the
+    // 4 KB sector the address is in.  That is how the boot ROM's range erase
+    // divides a range.
+    fn task_erase<T: Transport>(&mut self, t: &mut T) {
+        let (addr, remaining) = (self.erase_addr, self.erase_remaining);
+        let size = if addr % FLASH_BLOCK_SIZE == 0 && remaining >= FLASH_BLOCK_SIZE {
+            FLASH_BLOCK_SIZE
+        } else {
+            (FLASH_SECTOR_SIZE - addr % FLASH_SECTOR_SIZE).min(remaining)
+        };
+
+        if let Err(e) = self.ops.flash_erase(addr, size) {
+            self.stall(t, e);
+            return;
+        }
+
+        self.erase_addr = addr.wrapping_add(size);
+        self.erase_remaining = remaining - size;
+        if self.erase_remaining == 0 {
+            self.ack(t);
         }
     }
 
@@ -571,7 +685,7 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
             CMD_WRITE => {
                 let (addr, size) = (cmd.arg_u32(0), cmd.arg_u32(4));
                 let target = self.ops.write_prepare(addr, size)?;
-                if target == Target::Flash && self.flash_page.is_none() {
+                if target == Target::Flash && !self.shared.is_some_and(Shared::has_page) {
                     return Err(Status::NotPermitted);
                 }
                 self.xfer = Xfer::Write {
@@ -620,7 +734,7 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
         if self.data_in_filled {
             t.tx_flush();
             if !t.tx_pending() {
-                self.set_state(t, State::AwaitAck);
+                self.data_in_sent(t);
             }
             return;
         }
@@ -686,7 +800,7 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
                 self.data_in_filled = true;
                 t.tx_flush();
                 if !t.tx_pending() {
-                    self.set_state(t, State::AwaitAck);
+                    self.data_in_sent(t);
                 }
                 return;
             }
@@ -708,7 +822,7 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
     }
 
     fn fill(&mut self, buf: &mut [u8]) -> Result<Filled> {
-        match self.cmd_id {
+        match self.cmd_id() {
             CMD_READ => self.fill_read(buf),
             CMD_GET_INFO => self.fill_get_info(buf),
             CMD_OTP_READ => self.fill_otp(buf),
@@ -910,7 +1024,7 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
     }
 
     fn consume(&mut self, buf: &[u8]) -> Result<bool> {
-        match self.cmd_id {
+        match self.cmd_id() {
             CMD_WRITE => self.consume_write(buf),
             CMD_OTP_WRITE => self.consume_otp(buf),
             // Unreachable: only the DataOut state gets this far, and spec
@@ -939,26 +1053,21 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
         };
 
         if target == Target::Flash {
+            let mut page = self
+                .shared
+                .and_then(Shared::page)
+                .ok_or(Status::NotPermitted)?;
             let mut src = buf;
             while !src.is_empty() {
                 let space = FLASH_PAGE_SIZE - page_offset;
                 let chunk = core::cmp::min(src.len(), space);
-                {
-                    let page = self.flash_page.as_deref_mut().ok_or(Status::NotPermitted)?;
-                    page[page_offset..page_offset + chunk].copy_from_slice(&src[..chunk]);
-                }
+                page[page_offset..page_offset + chunk].copy_from_slice(&src[..chunk]);
                 page_offset += chunk;
                 received = received.wrapping_add(chunk as u32);
                 src = &src[chunk..];
 
                 if page_offset == FLASH_PAGE_SIZE || received == expected {
-                    {
-                        let page = self.flash_page.as_deref_mut().ok_or(Status::NotPermitted)?;
-                        page[page_offset..].fill(0);
-                    }
-                    // The borrow has to end before the operation is called, so
-                    // the page is copied out of the state and back in.
-                    let page = *self.flash_page.as_deref().ok_or(Status::NotPermitted)?;
+                    page[page_offset..].fill(0);
                     self.ops.flash_page_write(addr, &page)?;
                     addr = addr.wrapping_add(page_offset as u32);
                     page_offset = 0;
@@ -1079,68 +1188,66 @@ impl<'a, O: Ops, C: Custom> Picoboot<'a, O, C> {
         }
     }
 
-    /// Answer a control request, or say it is not picoboot's.
-    pub fn on_control<T: Transport>(
-        &mut self,
-        t: &mut T,
-        req: &Request,
-        stage: Stage,
-    ) -> Control<'_> {
-        // The host clearing a halt on one of our endpoints.  The stack has
-        // already cleared it by the time this runs, so what is left is to make
-        // the endpoint ready to be used again.
-        if req.request_type == RequestType::Standard
-            && req.request == 0x01 // CLEAR_FEATURE
-            && req.value == 0x00
-        // ENDPOINT_HALT
-        {
-            let ep = (req.index & 0xff) as u8;
-            if ep == self.endpoints.out || ep == self.endpoints.r#in {
-                if stage == Stage::Setup {
-                    if ep == self.endpoints.out {
-                        t.rx_clear();
-                    } else {
-                        t.tx_clear();
-                    }
-                }
-                // The state machine is left alone, which is what the bootrom
-                // does.
-                return Control::Ack;
-            }
+    /// `INTERFACE_RESET` (RP2350 datasheet 5.6.5.1).  Releases the endpoints
+    /// of a transport that halts, drops both queues, returns to waiting for a
+    /// command, and clears the status.  A command in progress is abandoned and
+    /// releases the lock.
+    pub fn reset<T: Transport>(&mut self, t: &mut T) {
+        if t.halts() {
+            // Releasing a halt drops what the endpoint's queue is holding, so
+            // both queues are emptied either way.
+            t.set_stalled(false);
+        } else {
+            t.rx_clear();
+            t.tx_clear();
         }
+        self.set_state(t, State::Idle);
+        self.set_status(Status::Ok, false);
+        // The RP2350 boot ROM clears the whole status, token and command ID
+        // included.
+        self.status.begin(0, 0);
+    }
 
-        if (req.request_type != RequestType::Class && req.request_type != RequestType::Vendor)
-            || req.recipient != Recipient::Interface
-        {
-            return Control::NotHandled;
+    /// Aborts the command in progress, for example when its host has stopped
+    /// responding, so the next command, from this host or another, can run.
+    ///
+    /// A command that sends data to the host, a READ for example, succeeds if
+    /// the host already has all of its data.  Any other command fails with
+    /// [`Status::UnknownError`], the way any failed command fails on that
+    /// transport: on one that can halt, such as USB, both endpoints halt.  On
+    /// one that can't, the next command is taken at once.
+    ///
+    /// Does nothing if no command is in progress, or if the command in
+    /// progress isn't waiting on the host, for example a FLASH_ERASE.
+    ///
+    /// Call it from the same place as [`Picoboot::poll`].
+    pub fn abort<T: Transport>(&mut self, t: &mut T) {
+        match self.state {
+            // The host has every byte, and only its acknowledgement is
+            // outstanding.  The command is complete, as it is when the host
+            // sends something else in place of the acknowledgement.
+            State::AwaitAck => {
+                self.set_status(Status::Ok, false);
+                self.set_state(t, State::Idle);
+            }
+            State::DataIn | State::CustomIn | State::DataOut => {
+                self.stall(t, Status::UnknownError);
+            }
+            State::Idle | State::AwaitZlp | State::Stalled | State::Erase => {}
         }
+    }
 
-        match req.request {
-            REQUEST_INTERFACE_RESET => {
-                if stage == Stage::Setup {
-                    t.set_stalled(Direction::Out, false);
-                    t.set_stalled(Direction::In, false);
-                    self.set_state(t, State::Idle);
-                    self.set_status(Status::Ok, false);
-                }
-                Control::Ack
-            }
-            REQUEST_GET_CMD_STATUS => {
-                if stage != Stage::Setup {
-                    return Control::Ack;
-                }
-                if (t.is_stalled(Direction::Out) || t.is_stalled(Direction::In))
-                    && self.status.code() == Status::Ok as u32
-                {
-                    // Halted with nothing to say for itself is a state the host
-                    // cannot act on, so it is reported as an error rather than
-                    // as success.
-                    self.set_status(Status::UnknownError, false);
-                    self.set_state(t, State::Stalled);
-                }
-                Control::Reply(&self.status.0)
-            }
-            _ => Control::NotHandled,
+    /// `GET_COMMAND_STATUS` (RP2350 datasheet 5.6.5.2), as the 16 bytes a host
+    /// reads.
+    ///
+    /// A transport whose endpoints are halted while the status reads
+    /// `Status::Ok` reports `Status::UnknownError` instead, because a host
+    /// can't act on a halt with no reason.
+    pub fn status<T: Transport>(&mut self, t: &mut T) -> &[u8; STATUS_LEN] {
+        if t.halts() && t.is_stalled() && self.status.code() == Status::Ok as u32 {
+            self.set_status(Status::UnknownError, false);
+            self.set_state(t, State::Stalled);
         }
+        &self.status.0
     }
 }

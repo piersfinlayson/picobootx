@@ -9,6 +9,7 @@
 #include "tusb_config.h"
 #include "picobootx.h"
 #include "picobootx_impl.h"
+#include "picobootx_tinyusb.h"
 #include "usb_descriptors.h"
 
 // Forward declarations of functions in main
@@ -57,17 +58,17 @@ void example_main(void) {
     // Set up USB hardware and PLL
     setup_usb();
 
-    // Initialize picoboot with the ops and state block we've set up
+    // Initialize picoboot with the ops and state block we've set up, before
+    // tinyusb, which can call app_picoboot_reset_cb once it is running
     picoboot_init(
         picoboot_state,
+        &picoboot_tinyusb,      // Served over tinyusb
+        NULL,                   // No shared block, so no flash page buffer and
+                                // WRITE to flash is refused.  WRITE to memory
+                                // and OTP_WRITE are unaffected and are served
+                                // above.
         &picoboot_ops,
         NULL,                   // No custom protocol support
-        NULL,                   // No flash page buffer, so WRITE to flash is
-                                // refused.  WRITE to memory and OTP_WRITE are
-                                // unaffected and are served above.
-        BOARD_TUD_RHPORT,       // Always 0 on RP2350
-        EPNUM_PICOBOOTX_OUT,    // EP OUT
-        EPNUM_PICOBOOTX_IN,     // EP IN
         NULL                    // No custom context needed
     );
 
@@ -95,6 +96,9 @@ void app_picoboot_rx_cb(uint32_t available_bytes) {
 }
 void app_picoboot_tx_cb(uint32_t sent_bytes) {
     picoboot_tx_cb(picoboot_state, sent_bytes);
+}
+void app_picoboot_reset_cb(void) {
+    picoboot_reset(picoboot_state);
 }
 
 // Invoked when a control transfer is received on vendor interface

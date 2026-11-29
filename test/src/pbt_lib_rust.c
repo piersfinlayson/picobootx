@@ -12,6 +12,8 @@
 
 size_t      picobootx_ffi_state_size(void);
 size_t      picobootx_ffi_state_align(void);
+size_t      picobootx_ffi_shared_size(void);
+size_t      picobootx_ffi_shared_align(void);
 uint8_t     picobootx_ffi_state_of(const void *state);
 const char *picobootx_ffi_state_name(uint8_t state);
 uint32_t    picobootx_ffi_layout(uint32_t *out, uint32_t len);
@@ -22,6 +24,14 @@ size_t pbt_lib_state_size(void) {
 
 size_t pbt_lib_state_align(void) {
     return picobootx_ffi_state_align();
+}
+
+size_t pbt_lib_shared_size(void) {
+    return picobootx_ffi_shared_size();
+}
+
+size_t pbt_lib_shared_align(void) {
+    return picobootx_ffi_shared_align();
 }
 
 pb_state_t pbt_lib_state_of(const pb_state_block_t *state) {

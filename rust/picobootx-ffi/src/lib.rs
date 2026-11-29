@@ -18,12 +18,11 @@ mod transport;
 
 use core::ffi::{c_char, c_void};
 
-use cabi::{CCommand, CControlRequest, CCustomOps, COps};
-use cabi::{CONTROL_STAGE_DATA, CONTROL_STAGE_SETUP};
-use picobootx::{Control, Endpoints, Picoboot, Recipient, Request, RequestType, Stage, State};
+use cabi::{CCommand, CCustomOps, COps, CTctx, CTransport};
+use picobootx::{Picoboot, Shared, State};
 
 use ops::{CustomTable, OpsTable};
-use transport::VendorTransport;
+use transport::CTransportRef;
 
 /// The state block, as the C sees it: a pointer to storage the caller owns.
 ///
@@ -31,11 +30,10 @@ use transport::VendorTransport;
 /// for its size and alignment rather than being told a constant.
 struct FfiState {
     pb: Picoboot<'static, OpsTable, CustomTable>,
-    ep_out: u8,
-    ep_in: u8,
-    // Where a control reply is handed to tinyusb from.  tinyusb keeps the
-    // pointer across the data stage and may write through it, so it names
-    // storage in the state block rather than a borrow of the library's.
+    transport: CTctx,
+    // Where picoboot_status hands the status from.  tinyusb keeps the pointer
+    // across the data stage, so it points to storage in the state block rather
+    // than a borrow of the library's.
     reply: [u8; picobootx::wire::STATUS_LEN],
 }
 
@@ -79,37 +77,35 @@ unsafe fn state<'a>(p: *mut c_void) -> &'a mut FfiState {
 // ---------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn picoboot_init(
-    state_block: *mut c_void,
-    ops: *const COps,
-    custom: *const CCustomOps,
-    flash_write_buf: *mut u8,
-    rhport: u8,
-    ep_out: u8,
-    ep_in: u8,
-    ctx: *mut c_void,
-) {
-    let _ = rhport;
+pub unsafe extern "C" fn picoboot_shared_init(shared: *mut c_void, flash_write_buf: *mut u8) {
     let page = if flash_write_buf.is_null() {
         None
     } else {
-        // The caller owns this for as long as the state block, which is what
+        // The caller owns this for as long as the shared block, which is what
         // picobootx.h asks of an integrator.
         Some(unsafe { &mut *flash_write_buf.cast::<[u8; 256]>() })
     };
+    unsafe { shared.cast::<Shared<'static>>().write(Shared::new(page)) };
+}
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn picoboot_init(
+    state_block: *mut c_void,
+    transport: CTctx,
+    shared: *const c_void,
+    ops: *const COps,
+    custom: *const CCustomOps,
+    ctx: *mut c_void,
+) {
+    // The caller owns the shared block for as long as the state block.
+    let shared = unsafe { shared.cast::<Shared<'static>>().as_ref() };
     let value = FfiState {
         pb: Picoboot::new(
             OpsTable::new(ops, ctx),
             CustomTable::new(custom, ctx),
-            page,
-            Endpoints {
-                out: ep_out,
-                r#in: ep_in,
-            },
+            shared,
         ),
-        ep_out,
-        ep_in,
+        transport,
         reply: [0; picobootx::wire::STATUS_LEN],
     };
     unsafe { state_block.cast::<FfiState>().write(value) };
@@ -118,7 +114,7 @@ pub unsafe extern "C" fn picoboot_init(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn picoboot_task(state_block: *mut c_void) {
     let s = unsafe { state(state_block) };
-    let mut t = VendorTransport::new(s.ep_out, s.ep_in);
+    let mut t = CTransportRef::new(s.transport);
     s.pb.poll(&mut t);
 }
 
@@ -127,7 +123,7 @@ pub unsafe extern "C" fn picoboot_tx_cb(state_block: *mut c_void, sent_bytes: u3
     // picobootx.h takes the count, and the library does not read it.
     let _ = sent_bytes;
     let s = unsafe { state(state_block) };
-    let mut t = VendorTransport::new(s.ep_out, s.ep_in);
+    let mut t = CTransportRef::new(s.transport);
     s.pb.on_tx(&mut t);
 }
 
@@ -137,68 +133,30 @@ pub unsafe extern "C" fn picoboot_rx_cb(state_block: *mut c_void, available_byte
     // which is where this one came from.
     let _ = available_bytes;
     let s = unsafe { state(state_block) };
-    let mut t = VendorTransport::new(s.ep_out, s.ep_in);
+    let mut t = CTransportRef::new(s.transport);
     s.pb.on_rx(&mut t);
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn picoboot_control_xfer_cb(
-    state_block: *mut c_void,
-    rhport: u8,
-    stage: u8,
-    req: *const CControlRequest,
-) -> bool {
+pub unsafe extern "C" fn picoboot_reset(state_block: *mut c_void) {
     let s = unsafe { state(state_block) };
-    let c = unsafe { &*req };
+    let mut t = CTransportRef::new(s.transport);
+    s.pb.reset(&mut t);
+}
 
-    let bm = c.bm_request_type;
-    let request = Request {
-        request_type: match (bm >> 5) & 0x3 {
-            0 => RequestType::Standard,
-            1 => RequestType::Class,
-            2 => RequestType::Vendor,
-            other => RequestType::Other(other),
-        },
-        recipient: match bm & 0x1f {
-            0 => Recipient::Device,
-            1 => Recipient::Interface,
-            2 => Recipient::Endpoint,
-            _ => Recipient::Other,
-        },
-        dir_in: bm & 0x80 != 0,
-        request: c.b_request,
-        value: c.w_value,
-        index: c.w_index,
-        length: c.w_length,
-    };
-    let stage_enum = match stage {
-        CONTROL_STAGE_SETUP => Stage::Setup,
-        CONTROL_STAGE_DATA => Stage::Data,
-        _ => Stage::Ack,
-    };
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn picoboot_abort(state_block: *mut c_void) {
+    let s = unsafe { state(state_block) };
+    let mut t = CTransportRef::new(s.transport);
+    s.pb.abort(&mut t);
+}
 
-    let mut t = VendorTransport::new(s.ep_out, s.ep_in);
-    let reply_len = match s.pb.on_control(&mut t, &request, stage_enum) {
-        Control::NotHandled => return false,
-        Control::Ack => None,
-        Control::Reply(data) => {
-            let n = core::cmp::min(data.len(), s.reply.len());
-            let mut copy = [0u8; picobootx::wire::STATUS_LEN];
-            copy[..n].copy_from_slice(&data[..n]);
-            s.reply = copy;
-            Some(n)
-        }
-    };
-
-    if stage != CONTROL_STAGE_SETUP {
-        return true;
-    }
-    match reply_len {
-        None => unsafe { cabi::tud_control_status(rhport, req) },
-        Some(n) => unsafe {
-            cabi::tud_control_xfer(rhport, req, s.reply.as_mut_ptr().cast::<c_void>(), n as u16)
-        },
-    }
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn picoboot_status(state_block: *mut c_void) -> *const u8 {
+    let s = unsafe { state(state_block) };
+    let mut t = CTransportRef::new(s.transport);
+    s.reply = *s.pb.status(&mut t);
+    s.reply.as_ptr()
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +174,16 @@ pub extern "C" fn picobootx_ffi_state_align() -> usize {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn picobootx_ffi_shared_size() -> usize {
+    core::mem::size_of::<Shared<'static>>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn picobootx_ffi_shared_align() -> usize {
+    core::mem::align_of::<Shared<'static>>()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn picobootx_ffi_state_of(state_block: *const c_void) -> u8 {
     let s = unsafe { &*state_block.cast::<FfiState>() };
     s.pb.state() as u8
@@ -223,7 +191,7 @@ pub unsafe extern "C" fn picobootx_ffi_state_of(state_block: *const c_void) -> u
 
 #[unsafe(no_mangle)]
 pub extern "C" fn picobootx_ffi_state_name(state: u8) -> *const c_char {
-    const NAMES: [&[u8]; 7] = [
+    const NAMES: [&[u8]; 8] = [
         b"IDLE\0",
         b"DATA_OUT\0",
         b"DATA_IN\0",
@@ -231,6 +199,7 @@ pub extern "C" fn picobootx_ffi_state_name(state: u8) -> *const c_char {
         b"AWAIT_ZLP\0",
         b"AWAIT_ACK\0",
         b"STALLED\0",
+        b"ERASE\0",
     ];
     match NAMES.get(state as usize) {
         Some(n) => n.as_ptr().cast::<c_char>(),
@@ -247,7 +216,7 @@ pub extern "C" fn picobootx_ffi_state_name(state: u8) -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn picobootx_ffi_layout(out: *mut u32, len: u32) -> u32 {
     use core::mem::{align_of, offset_of, size_of};
-    let values: [u32; 15] = [
+    let values: [u32; 16] = [
         size_of::<picobootx::Status>() as u32,
         size_of::<CCommand>() as u32,
         align_of::<CCommand>() as u32,
@@ -262,7 +231,8 @@ pub unsafe extern "C" fn picobootx_ffi_layout(out: *mut u32, len: u32) -> u32 {
         offset_of!(COps, otp_write) as u32,
         size_of::<CCustomOps>() as u32,
         offset_of!(CCustomOps, fill) as u32,
-        size_of::<CControlRequest>() as u32,
+        size_of::<CTransport>() as u32,
+        offset_of!(CTransport, set_stalled) as u32,
     ];
     let n = core::cmp::min(len as usize, values.len());
     for (i, v) in values.iter().take(n).enumerate() {
@@ -296,4 +266,5 @@ const _: () = {
     assert!(State::AwaitZlp as u8 == 4);
     assert!(State::AwaitAck as u8 == 5);
     assert!(State::Stalled as u8 == 6);
+    assert!(State::Erase as u8 == 7);
 };

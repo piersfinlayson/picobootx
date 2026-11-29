@@ -35,6 +35,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use picoboot::{Access, Connection, Picoboot, PicobootCmd, PicobootCmdId, Target};
+use picoboot_nusb::UsbDevice;
 
 /// Where the checks work, and how much they move.  The flash model behind the
 /// bridge covers the whole window picobootx admits, so the addresses here are
@@ -183,7 +184,7 @@ async fn main() -> ExitCode {
     // The device is found rather than chosen: the first PICOBOOT device on the
     // bus is whatever happens to be plugged in, and these checks would take a
     // board apart.
-    let candidates = match Picoboot::list_devices(None).await {
+    let candidates = match UsbDevice::list(None).await {
         Ok(d) => d,
         Err(e) => {
             println!("  FAIL  picoboot-rs lists the bus: {e}");
@@ -225,7 +226,8 @@ async fn main() -> ExitCode {
         }
     };
 
-    let mut picoboot = match Picoboot::new(device).await {
+    let opened = async { Picoboot::new(UsbDevice::new(device).await?) }.await;
+    let mut picoboot = match opened {
         Ok(p) => p,
         Err(e) => {
             println!("  FAIL  picoboot-rs finds the device: {e}");

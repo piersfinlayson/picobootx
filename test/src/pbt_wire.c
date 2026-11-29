@@ -4,10 +4,10 @@
 
 // The wire picobootx's core talks to.
 //
-// On a device this is src/picobootx_vendor.c driving tinyusb's endpoint
-// streams.  Here it is a pair of packet queues, implementing the same
-// picoboot_vendor_* API, plus the two tinyusb control entry points the core
-// answers through.
+// On a device this is src/picobootx_tinyusb.c driving tinyusb's endpoint
+// streams.  Here it is a pair of packet queues behind the same transport,
+// picoboot_tinyusb, plus the endpoint addresses and the two tinyusb control
+// entry points src/picobootx_tinyusb_control.c answers through.
 //
 // The model keeps packet boundaries rather than presenting a byte stream.  It
 // has to: the protocol's acknowledgement is a packet, the absence of a trailing
@@ -19,7 +19,7 @@
 #include <string.h>
 
 #include "pbt.h"
-#include "picobootx_vendor.h"
+#include "picobootx_tinyusb.h"
 
 // The bulk FIFOs are one endpoint's worth each, as CFG_TUD_PICOBOOT_RX_BUFSIZE
 // and CFG_TUD_PICOBOOT_TX_BUFSIZE set them.
@@ -45,6 +45,7 @@ static uint32_t s_rx_len;
 static uint32_t s_rx_pos;
 
 static uint32_t pbt_rx_available(void) { return s_rx_len - s_rx_pos; }
+static void     pbt_rx_clear(void);
 
 // ---------------------------------------------------------------------------
 // Transmit side
@@ -152,22 +153,16 @@ void pbt_wire_short_read(uint32_t bytes) { s_short_read = bytes; }
 void pbt_wire_short_write(uint32_t bytes) { s_short_write = bytes; }
 
 // ---------------------------------------------------------------------------
-// picoboot_vendor_* — receive
+// The transport — receive
 // ---------------------------------------------------------------------------
 
-uint32_t picoboot_vendor_available(void) {
+static uint32_t wire_rx_available(pb_tctx_t t) {
+    (void)t;
     return pbt_rx_available();
 }
 
-bool picoboot_vendor_peek(uint8_t *u8) {
-    if (pbt_rx_available() == 0u) {
-        return false;
-    }
-    *u8 = s_rx[s_rx_pos];
-    return true;
-}
-
-uint32_t picoboot_vendor_read(void *buffer, uint32_t bufsize) {
+static uint32_t wire_rx_read(pb_tctx_t t, void *buffer, uint32_t bufsize) {
+    (void)t;
     uint32_t avail = pbt_rx_available();
     uint32_t n     = bufsize < avail ? bufsize : avail;
 
@@ -185,40 +180,41 @@ uint32_t picoboot_vendor_read(void *buffer, uint32_t bufsize) {
     return n;
 }
 
-void picoboot_vendor_read_clear(void) {
+static void pbt_rx_clear(void) {
     pbt_log("rx_clear", pbt_rx_available(), 0, 0, 0);
     s_rx_len = 0;
     s_rx_pos = 0;
 }
 
-bool picoboot_vendor_read_xfer(void) {
-    return true;
+static void wire_rx_clear(pb_tctx_t t) {
+    (void)t;
+    pbt_rx_clear();
 }
 
-bool picoboot_vendor_write_pending(void) {
-    return s_tx_len > 0u;
-}
-
-void picoboot_vendor_read_pause(void) {
-    pbt_log("rx_pause", 0, 0, 0, 0);
-    s_rx_paused = true;
-}
-
-void picoboot_vendor_read_resume(void) {
-    pbt_log("rx_resume", 0, 0, 0, 0);
-    s_rx_paused = false;
+// The driver pauses the OUT endpoint while the device owes the host packets, or
+// has a command to run, and takes packets in every other phase.
+static void wire_phase(pb_tctx_t t, pb_phase_t phase) {
+    (void)t;
+    if (phase == PB_PHASE_IN || phase == PB_PHASE_CLOSED) {
+        pbt_log("rx_pause", 0, 0, 0, 0);
+        s_rx_paused = true;
+    } else {
+        pbt_log("rx_resume", 0, 0, 0, 0);
+        s_rx_paused = false;
+    }
 }
 
 // ---------------------------------------------------------------------------
-// picoboot_vendor_* — transmit
+// The transport — transmit
 // ---------------------------------------------------------------------------
 
-uint32_t picoboot_vendor_write_available(void) {
+static uint32_t wire_tx_available(pb_tctx_t t) {
+    (void)t;
     return s_tx_fifo - s_tx_len;
 }
 
-uint32_t picoboot_vendor_write(const void *buffer, uint32_t bufsize) {
-    uint32_t space = picoboot_vendor_write_available();
+static uint32_t wire_tx_write(pb_tctx_t t, const void *buffer, uint32_t bufsize) {
+    uint32_t space = wire_tx_available(t);
     uint32_t n     = bufsize < space ? bufsize : space;
 
     if (s_short_write != PBT_NO_FAULT) {
@@ -235,7 +231,7 @@ uint32_t picoboot_vendor_write(const void *buffer, uint32_t bufsize) {
     return n;
 }
 
-uint32_t picoboot_vendor_write_flush(void) {
+static uint32_t pbt_tx_flush(void) {
     if (s_tx_len == 0u) {
         return 0u;
     }
@@ -254,8 +250,8 @@ uint32_t picoboot_vendor_write_flush(void) {
     memcpy(s_payload + s_payload_len, s_tx, s_tx_len);
     s_payload_len += s_tx_len;
 
-    // The first byte is carried in the log so a one-byte acknowledgement can be
-    // told apart from a one-byte data packet without going to the packet array.
+    // The first byte is in the log so a one-byte acknowledgement can be told
+    // apart from a one-byte data packet without going to the packet array.
     pbt_log("packet_in", s_tx_len, s_tx[0], 0, 0);
 
     uint32_t sent = s_tx_len;
@@ -263,13 +259,27 @@ uint32_t picoboot_vendor_write_flush(void) {
     return sent;
 }
 
-bool picoboot_vendor_write_clear(void) {
-    pbt_log("tx_clear", s_tx_len, 0, 0, 0);
-    s_tx_len = 0;
-    return true;
+static void wire_tx_flush(pb_tctx_t t) {
+    (void)t;
+    pbt_tx_flush();
 }
 
-bool picoboot_vendor_send_zlp(void) {
+static void pbt_tx_clear(void) {
+    pbt_log("tx_clear", s_tx_len, 0, 0, 0);
+    s_tx_len = 0;
+}
+
+static void wire_tx_clear(pb_tctx_t t) {
+    (void)t;
+    pbt_tx_clear();
+}
+
+static bool wire_tx_pending(pb_tctx_t t) {
+    (void)t;
+    return s_tx_len > 0u;
+}
+
+static bool wire_send_ack(pb_tctx_t t) {
     if (s_refuse_zlp) {
         // The device's refuses when the write is not accepted or the flush
         // cannot claim the endpoint, and reports the refusal the same way.
@@ -278,35 +288,25 @@ bool picoboot_vendor_send_zlp(void) {
         return false;
     }
 
-    // This mirrors the body in src/picobootx_vendor.c, which does not send a
+    // This mirrors the body in src/picobootx_tinyusb.c, which does not send a
     // zero-length packet at all: it sends a single zero byte.  The two must
     // agree, or the suite pins behaviour the device does not have.
     //
     // picoboot_rx_cb accepts both a zero-length and a one-byte packet as the
     // host's acknowledgement, for the same reason in the other direction.
     uint8_t buf[1] = { 0 };
-    if (picoboot_vendor_write(buf, 1) != 1u) {
+    if (wire_tx_write(t, buf, 1) != 1u) {
         return false;
     }
-    return picoboot_vendor_write_flush() == 1u;
+    return pbt_tx_flush() == 1u;
 }
 
 // ---------------------------------------------------------------------------
-// picoboot_vendor_* — endpoint management
+// The transport — endpoint management
 // ---------------------------------------------------------------------------
 
-bool picoboot_vendor_is_endpoint_stalled(uint8_t ep_addr) {
-    const bool *flag = pbt_stall_flag(ep_addr);
-    return flag != NULL && *flag;
-}
-
-void picoboot_vendor_stall_endpoint(uint8_t ep_addr) {
+static void pbt_stall_endpoint(uint8_t ep_addr) {
     bool *flag = pbt_stall_flag(ep_addr);
-    if (flag == NULL) {
-        pbt_fail(__FILE__, __LINE__, "stall of unknown endpoint 0x%02x",
-                 ep_addr);
-        return;
-    }
     if (*flag) {
         // Already halted.  The device driver returns without touching the
         // endpoint, and so does this.
@@ -317,14 +317,8 @@ void picoboot_vendor_stall_endpoint(uint8_t ep_addr) {
     *flag = true;
 }
 
-void picoboot_vendor_unstall_endpoint(uint8_t ep_addr) {
+static void pbt_unstall_endpoint(uint8_t ep_addr) {
     bool *flag = pbt_stall_flag(ep_addr);
-    if (flag == NULL) {
-        pbt_fail(__FILE__, __LINE__, "unstall of unknown endpoint 0x%02x",
-                 ep_addr);
-        return;
-    }
-
     bool was_stalled = *flag;
     if (was_stalled) {
         pbt_log("unstall", ep_addr, 0, 0, 0);
@@ -336,16 +330,52 @@ void picoboot_vendor_unstall_endpoint(uint8_t ep_addr) {
     // recorded because the two are different code paths on a device.
     if (ep_addr == PBT_EP_OUT) {
         if (was_stalled) {
-            picoboot_vendor_read_clear();
+            pbt_rx_clear();
         } else {
             pbt_log("rx_clear_soft", pbt_rx_available(), 0, 0, 0);
             s_rx_len = 0;
             s_rx_pos = 0;
         }
     } else {
-        picoboot_vendor_write_clear();
+        pbt_tx_clear();
     }
 }
+
+static bool wire_is_stalled(pb_tctx_t t) {
+    (void)t;
+    return s_stalled_out || s_stalled_in;
+}
+
+static void wire_set_stalled(pb_tctx_t t, bool stalled) {
+    (void)t;
+    if (stalled) {
+        pbt_stall_endpoint(PBT_EP_OUT);
+        pbt_stall_endpoint(PBT_EP_IN);
+    } else {
+        pbt_unstall_endpoint(PBT_EP_OUT);
+        pbt_unstall_endpoint(PBT_EP_IN);
+    }
+}
+
+static const picoboot_transport_t k_wire = {
+    .rx_available = wire_rx_available,
+    .rx_read      = wire_rx_read,
+    .rx_clear     = wire_rx_clear,
+    .phase        = wire_phase,
+    .tx_available = wire_tx_available,
+    .tx_write     = wire_tx_write,
+    .tx_flush     = wire_tx_flush,
+    .tx_clear     = wire_tx_clear,
+    .tx_pending   = wire_tx_pending,
+    .send_ack     = wire_send_ack,
+    .is_stalled   = wire_is_stalled,
+    .set_stalled  = wire_set_stalled,
+};
+
+const picoboot_transport_t *const picoboot_tinyusb = &k_wire;
+
+uint8_t picoboot_tinyusb_ep_out(void) { return PBT_EP_OUT; }
+uint8_t picoboot_tinyusb_ep_in(void)  { return PBT_EP_IN; }
 
 // ---------------------------------------------------------------------------
 // tinyusb control entry points
@@ -429,7 +459,7 @@ void pbt_host_send(const void *data, uint32_t len) {
 
     // The vendor driver notifies the protocol handler with what is now
     // available, not with what this packet carried.
-    picoboot_rx_cb(pbt_state(), picoboot_vendor_available());
+    picoboot_rx_cb(pbt_state(), pbt_rx_available());
 }
 
 void pbt_host_send_cmd(const picoboot_cmd_t *cmd) {
@@ -463,8 +493,11 @@ void pbt_pump(void) {
         uint32_t   packets = s_packet_count;
         pb_state_t state   = pbt_cur_state();
 
-        picoboot_task(pbt_state());
-        pbt_complete_tx();
+        if (pbt_started()) {
+            picoboot_task(pbt_state());
+            pbt_complete_tx();
+        }
+        pbt_plain_task();
 
         if (pbt_event_count() == events && s_packet_count == packets &&
             pbt_cur_state() == state) {
@@ -487,7 +520,8 @@ uint32_t       pbt_payload_len(void) { return s_payload_len; }
 const uint8_t *pbt_payload(void)     { return s_payload; }
 
 bool pbt_ep_stalled(uint8_t ep_addr) {
-    return picoboot_vendor_is_endpoint_stalled(ep_addr);
+    const bool *flag = pbt_stall_flag(ep_addr);
+    return flag != NULL && *flag;
 }
 
 void pbt_force_stall(uint8_t ep_addr) {

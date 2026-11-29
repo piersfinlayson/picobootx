@@ -79,16 +79,12 @@ Two ways in, and they are meant to be mixed.
 the part's own terms throughout:
 
 ```rust,no_run
-use picobootx::{Endpoints, Picoboot};
+use picobootx::{Picoboot, Shared};
 use picobootx_rp2350::Rp2350;
 
 # let mut flash_page = [0u8; picobootx::wire::FLASH_PAGE_SIZE];
-let mut pb = Picoboot::new(
-    Rp2350,
-    picobootx::NoCustom,
-    Some(&mut flash_page),           // a 256-byte page buffer, for flash writes
-    Endpoints { out: 0x03, r#in: 0x83 },
-);
+let shared = Shared::new(Some(&mut flash_page)); // a 256-byte page, for flash writes
+let mut pb = Picoboot::new(Rp2350, picobootx::NoCustom, Some(&shared));
 ```
 
 The free functions beside it are the same work a piece at a time, so an `Ops` of

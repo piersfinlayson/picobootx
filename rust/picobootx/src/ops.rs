@@ -183,9 +183,11 @@ pub struct Reboot {
 /// [`Status::InvalidCmdLength`] and [`Status::InvalidTransferLen`] for a
 /// command whose header disagrees with what that command carries, and
 /// [`Status::UnknownCmd`] for an identifier or a magic it does not know.  It
-/// also answers [`Status::NotPermitted`] for a flash `WRITE` when
-/// `Picoboot::new` was given no page buffer, and [`Status::UnknownError`] when
-/// the transport refuses a write it accepted room for.
+/// also answers [`Status::NotPermitted`] for a flash `WRITE` when its
+/// `Shared` has no page buffer, [`Status::InvalidState`] for a command that
+/// arrives while another instance on the same `Shared` has one in progress,
+/// and [`Status::UnknownError`] when the transport refuses a write it accepted
+/// room for.
 pub trait Ops {
     /// The smallest transmit FIFO this `Ops` can be served by — the most room
     /// it needs offered in a single call.
@@ -251,13 +253,23 @@ pub trait Ops {
         Err(Status::NotPermitted)
     }
 
-    /// Whether this range may be erased, before any of it is.
+    /// Whether this range may be erased, before any of it is.  Called once per
+    /// `FLASH_ERASE`, with the whole range it asks for.
     fn flash_erase_prepare(&mut self, addr: u32, size: u32) -> Result {
         let _ = (addr, size);
         Err(Status::UnknownCmd)
     }
 
-    /// Erase the range.
+    /// Erase one block of the range `flash_erase_prepare` accepted.
+    ///
+    /// Called once per block, in ascending order, until the range is erased.
+    /// The block is a [`FLASH_BLOCK_SIZE`](crate::wire::FLASH_BLOCK_SIZE)
+    /// block aligned to `FLASH_BLOCK_SIZE`, or a part of one
+    /// [`FLASH_SECTOR_SIZE`](crate::wire::FLASH_SECTOR_SIZE) sector.  The
+    /// command is in progress until the last block is erased, and a reset
+    /// between blocks ends it with the rest of the range unerased.  An error
+    /// fails the command and no further block is erased.  For a range of no
+    /// bytes this isn't called.
     fn flash_erase(&mut self, addr: u32, size: u32) -> Result {
         let _ = (addr, size);
         Err(Status::UnknownCmd)

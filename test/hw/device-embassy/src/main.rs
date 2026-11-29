@@ -30,7 +30,7 @@ use embassy_usb::control::{InResponse, OutResponse, Recipient, Request, RequestT
 use embassy_usb::{Builder, Config, Handler};
 
 use picobootx::wire::FLASH_PAGE_SIZE;
-use picobootx::{Endpoints, NoCustom, Reboot};
+use picobootx::{Endpoints, NoCustom, Reboot, Shared};
 use picobootx_embassy::{PicobootClass, Rp2350EndpointControl};
 use picobootx_rp2350::{Rp2350, reboot};
 
@@ -76,6 +76,22 @@ const DIAG_LEN: usize = 8;
 const REQ_SCRATCH: u8 = 0x47;
 const SCRATCH_REPLY_LEN: usize = 16;
 
+// Abort the command in progress with picoboot's abort, which fails a command
+// waiting on the host for data by halting both bulk endpoints.  wValue is
+// checked as well, so a stray vendor request cannot abort a command.
+const REQ_FAIL: u8 = 0x48;
+const REQ_FAIL_VALUE: u16 = 0xfa11;
+
+// Read the bulk endpoints' buffer control words, IN then OUT, as the controller
+// holds them.  An armed buffer's word contains the data toggle it was armed
+// with, which no other request reports.
+const REQ_BUF_CTRL: u8 = 0x49;
+const BUF_CTRL_LEN: usize = 8;
+
+// Where the controller keeps the bulk endpoints' buffer control words.
+const EP_BUF_CTRL_IN: usize = 0x5010_0088;
+const EP_BUF_CTRL_OUT: usize = 0x5010_008c;
+
 /// How much room the host is given.  Enough for a transfer of several packets
 /// with room to write past the end and see that it was not written.
 const SCRATCH_LEN: usize = 1024;
@@ -105,6 +121,7 @@ struct Bootsel<'d, 'a> {
     picoboot: &'d PicobootClass<'a, Rp2350, NoCustom, Rp2350EndpointControl>,
     diag: [u8; DIAG_LEN],
     scratch: [u8; SCRATCH_REPLY_LEN],
+    buf_ctrl: [u8; BUF_CTRL_LEN],
 }
 
 impl Handler for Bootsel<'_, '_> {
@@ -112,6 +129,16 @@ impl Handler for Bootsel<'_, '_> {
         // Every field is checked, and anything else is passed on rather than
         // answered.  Returning None leaves the request for another handler,
         // so this cannot refuse on picoboot's behalf.
+        if req.request_type == RequestType::Vendor
+            && req.recipient == Recipient::Interface
+            && req.request == REQ_FAIL
+            && req.value == REQ_FAIL_VALUE
+            && req.length == 0
+        {
+            self.picoboot.abort();
+            return Some(OutResponse::Accepted);
+        }
+
         if req.request_type != RequestType::Vendor
             || req.recipient != Recipient::Interface
             || req.request != REQ_BOOTSEL
@@ -147,6 +174,20 @@ impl Handler for Bootsel<'_, '_> {
             self.scratch[8..12].copy_from_slice(&FLASH_SCRATCH_BASE.to_le_bytes());
             self.scratch[12..16].copy_from_slice(&FLASH_SCRATCH_LEN.to_le_bytes());
             return Some(InResponse::Accepted(&self.scratch));
+        }
+
+        if req.request == REQ_BUF_CTRL {
+            // SAFETY: both are the USB controller's buffer control words, which
+            // are always mapped and always readable as words.
+            let (bc_in, bc_out) = unsafe {
+                (
+                    (EP_BUF_CTRL_IN as *const u32).read_volatile(),
+                    (EP_BUF_CTRL_OUT as *const u32).read_volatile(),
+                )
+            };
+            self.buf_ctrl[0..4].copy_from_slice(&bc_in.to_le_bytes());
+            self.buf_ctrl[4..8].copy_from_slice(&bc_out.to_le_bytes());
+            return Some(InResponse::Accepted(&self.buf_ctrl));
         }
 
         if req.request != REQ_DIAG {
@@ -192,8 +233,10 @@ async fn main(_spawner: Spawner) {
     // product string above and the device panics as it is enumerated.
     let mut control_buf = [0u8; 128];
 
-    // picobootx requires a buffer for flash writes.
+    // picobootx requires a buffer for flash writes, which the shared block
+    // holds.
     let mut flash_page = [0u8; FLASH_PAGE_SIZE];
+    let shared = Shared::new(Some(&mut flash_page));
 
     // No commands of this device's own.  The refusal the test needs comes from
     // the standard read, which the RP2350 defaults refuse for an address
@@ -201,7 +244,7 @@ async fn main(_spawner: Spawner) {
     let picoboot = PicobootClass::new(
         Rp2350,
         NoCustom,
-        Some(&mut flash_page),
+        Some(&shared),
         Endpoints {
             out: EP_OUT,
             r#in: EP_IN,
@@ -214,6 +257,7 @@ async fn main(_spawner: Spawner) {
         picoboot: &picoboot,
         diag: [0; DIAG_LEN],
         scratch: [0; SCRATCH_REPLY_LEN],
+        buf_ctrl: [0; BUF_CTRL_LEN],
     };
 
     let mut builder = Builder::new(

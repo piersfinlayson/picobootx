@@ -23,8 +23,7 @@
 # The reason is part of the entry.  Everything after the path is read by people.
 
 rust/picobootx/src/lib.rs                 module declarations and re-exports
-rust/picobootx/src/control.rs             the control endpoint's types
-rust/picobootx/src/transport.rs           the two transport traits
+rust/picobootx/src/control.rs             the control request numbers
 rust/picobootx-ffi/src/cabi.rs            the C types and the extern declarations
 rust/picobootx-rp2350/src/lib.rs          declarations, re-exports and the part's addresses
 rust/picobootx-rp2350/src/usb.rs          the part's USB registers, built only for the part

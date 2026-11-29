@@ -5,8 +5,8 @@
 // The usb suite's harness: a model of a USB host, and the device controller it
 // talks to.
 //
-// The core suite reaches picobootx through picoboot_vendor_*, standing in for
-// the transport.  This suite goes in one level lower, at tinyusb's own device
+// The core suite reaches picobootx through its own picoboot_tinyusb, standing
+// in for the driver.  This suite goes in one level lower, at tinyusb's own device
 // controller interface, so real tinyusb and picobootx's real vendor driver sit
 // between a scenario and the library.  A scenario therefore says what a host
 // does — enumerate, issue a control request, send a bulk packet — rather than
@@ -82,14 +82,25 @@ void usbt_app_task(void);
 // stands between them.  usbt_begin leaves the task running.
 void usbt_run_picoboot_task(bool run);
 
+// Whether the application's receive callback turns picobootx's task as well,
+// as an integrator may.  The task can then pause reads before the driver
+// re-arms the receive endpoint.  usbt_begin leaves it off.
+void usbt_run_task_in_rx_cb(bool run);
+
 // The library's state block.  See pbt.h.
 pb_state_block_t *usbt_state(void);
+
+// The shared block the USB instance is passed, and a second instance may be.
+pb_shared_t *usbt_shared(void);
 
 // What the library is doing, for a scenario asserting it.
 pb_state_t usbt_cur_state(void);
 
 // Signal a bus reset, as a host does before it addresses a device.
 void usbt_bus_reset(void);
+
+// The host goes away, as when the cable is pulled.
+void usbt_detach(void);
 
 // The whole of enumeration: reset, read the device descriptor, assign an
 // address, read the configuration descriptor, select the configuration.

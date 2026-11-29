@@ -11,12 +11,8 @@
 
 use picobootx::wire::{CMD_LEN, DIR_IN, MAGIC, STATUS_LEN};
 use picobootx::{
-    Command, Control, Custom, Direction, Endpoints, Filled, NoCustom, Ops, Picoboot, Recipient,
-    Request, RequestType, Result, Stage, State, Status, Transport,
+    Command, Custom, Filled, NoCustom, Ops, Phase, Picoboot, Result, State, Status, Transport,
 };
-
-const EP_OUT: u8 = 0x03;
-const EP_IN: u8 = 0x84;
 
 const CMD_FLASH_ERASE: u8 = 0x03;
 const CMD_EXIT_XIP: u8 = 0x06;
@@ -45,10 +41,9 @@ struct Wire {
     sent: Vec<u8>,
     tx_capacity: usize,
     acks: usize,
-    stalled_out: bool,
-    stalled_in: bool,
-    /// Whether the protocol has told it to take nothing from the host.
-    rx_paused: bool,
+    stalled: bool,
+    /// What the protocol last said the host may do.
+    phase: Phase,
 }
 
 impl Wire {
@@ -59,9 +54,8 @@ impl Wire {
             sent: Vec::new(),
             tx_capacity,
             acks: 0,
-            stalled_out: false,
-            stalled_in: false,
-            rx_paused: false,
+            stalled: false,
+            phase: Phase::Command,
         }
     }
 
@@ -82,8 +76,8 @@ impl Transport for Wire {
         !self.fifo.is_empty()
     }
 
-    fn set_rx_paused(&mut self, paused: bool) {
-        self.rx_paused = paused;
+    fn phase(&mut self, phase: Phase) {
+        self.phase = phase;
     }
 
     fn rx_read(&mut self, buf: &mut [u8]) -> u32 {
@@ -120,18 +114,12 @@ impl Transport for Wire {
         true
     }
 
-    fn is_stalled(&self, dir: Direction) -> bool {
-        match dir {
-            Direction::Out => self.stalled_out,
-            Direction::In => self.stalled_in,
-        }
+    fn is_stalled(&self) -> bool {
+        self.stalled
     }
 
-    fn set_stalled(&mut self, dir: Direction, stalled: bool) {
-        match dir {
-            Direction::Out => self.stalled_out = stalled,
-            Direction::In => self.stalled_in = stalled,
-        }
+    fn set_stalled(&mut self, stalled: bool) {
+        self.stalled = stalled;
     }
 }
 
@@ -156,23 +144,9 @@ fn read_packet(addr: u32, size: u32) -> [u8; CMD_LEN] {
     buf
 }
 
-fn status_request() -> Request {
-    Request {
-        request_type: RequestType::Vendor,
-        recipient: Recipient::Interface,
-        dir_in: true,
-        request: 0x42, // GET_COMMAND_STATUS
-        value: 0,
-        index: 0,
-        length: STATUS_LEN as u16,
-    }
-}
-
 /// The status code the device would answer `GET_COMMAND_STATUS` with.
 fn status_code<O: Ops, C: Custom>(pb: &mut Picoboot<'_, O, C>, wire: &mut Wire) -> u32 {
-    let Control::Reply(block) = pb.on_control(wire, &status_request(), Stage::Setup) else {
-        panic!("GET_COMMAND_STATUS was not answered with a status block");
-    };
+    let block: &[u8; STATUS_LEN] = pb.status(wire);
     u32::from_le_bytes([block[4], block[5], block[6], block[7]])
 }
 
@@ -256,13 +230,6 @@ impl Custom for Overreporting {
     }
 }
 
-fn endpoints() -> Endpoints {
-    Endpoints {
-        out: EP_OUT,
-        r#in: EP_IN,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Scenarios
 // ---------------------------------------------------------------------------
@@ -271,20 +238,20 @@ fn endpoints() -> Endpoints {
 fn a_command_no_operation_was_written_for_is_refused_on_the_wire() {
     // The device that has not written READ halts and says why.
     let mut wire = Wire::new(64);
-    let mut pb = Picoboot::new(Bare, NoCustom, None, endpoints());
+    let mut pb = Picoboot::new(Bare, NoCustom, None);
 
     wire.host_send(&read_packet(0x2000_0000, 8));
     pb.poll(&mut wire);
 
     assert_eq!(pb.state(), State::Stalled);
-    assert!(wire.is_stalled(Direction::In));
+    assert!(wire.is_stalled());
     assert_eq!(status_code(&mut pb, &mut wire), Status::UnknownCmd as u32);
     assert!(wire.sent.is_empty());
 
     // The one thing changed: a device that writes the pair serves the same
     // command and the bytes arrive.
     let mut wire = Wire::new(64);
-    let mut pb = Picoboot::new(Reader, NoCustom, None, endpoints());
+    let mut pb = Picoboot::new(Reader, NoCustom, None);
 
     wire.host_send(&read_packet(0x2000_0000, 8));
     pb.poll(&mut wire);
@@ -301,7 +268,7 @@ fn a_command_the_device_serves_and_the_protocol_does_not_is_refused() {
     // The refusal is the operation's, not the command table's, which is what
     // separates this from an identifier the protocol has never heard of.
     let mut wire = Wire::new(64);
-    let mut pb = Picoboot::new(Bare, NoCustom, None, endpoints());
+    let mut pb = Picoboot::new(Bare, NoCustom, None);
 
     let mut cmd = packet(MAGIC, CMD_FLASH_ERASE, 0x08, 0);
     cmd[16..20].copy_from_slice(&0x1000_0000u32.to_le_bytes());
@@ -316,7 +283,7 @@ fn a_command_the_device_serves_and_the_protocol_does_not_is_refused() {
 #[test]
 fn the_operations_stay_reachable_once_the_protocol_holds_them() {
     let mut wire = Wire::new(64);
-    let mut pb = Picoboot::new(Switch { refuse: None }, NoCustom, None, endpoints());
+    let mut pb = Picoboot::new(Switch { refuse: None }, NoCustom, None);
 
     wire.host_send(&packet(MAGIC, CMD_EXIT_XIP, 0x00, 0));
     pb.poll(&mut wire);
@@ -344,7 +311,7 @@ fn the_custom_commands_stay_reachable_once_the_protocol_holds_them() {
         magic: None,
         dispatched: 0,
     };
-    let mut pb = Picoboot::new(Bare, custom, None, endpoints());
+    let mut pb = Picoboot::new(Bare, custom, None);
 
     // No magic named, so a command carrying ours is not ours.
     wire.host_send(&packet(OURS, 0x01, 0x00, 0));
@@ -355,24 +322,12 @@ fn the_custom_commands_stay_reachable_once_the_protocol_holds_them() {
 
     // Name it through the accessor, and the same packet is dispatched.
     pb.custom().magic = Some(OURS);
-    pb.on_control(&mut wire, &interface_reset(), Stage::Setup);
+    pb.reset(&mut wire);
 
     wire.host_send(&packet(OURS, 0x01, 0x00, 0));
     pb.poll(&mut wire);
     assert_eq!(pb.state(), State::AwaitZlp);
     assert_eq!(pb.custom().dispatched, 1);
-}
-
-fn interface_reset() -> Request {
-    Request {
-        request_type: RequestType::Vendor,
-        recipient: Recipient::Interface,
-        dir_in: false,
-        request: 0x41,
-        value: 0,
-        index: 0,
-        length: 0,
-    }
 }
 
 #[test]
@@ -384,7 +339,7 @@ fn a_fill_that_reports_more_than_the_room_it_was_given_is_refused() {
     // exists to prevent, and is not something the transport could catch on the
     // library's behalf afterwards.
     let mut wire = Wire::new(PUMP_BUF);
-    let mut pb = Picoboot::new(Bare, Overreporting { over: 1 }, None, endpoints());
+    let mut pb = Picoboot::new(Bare, Overreporting { over: 1 }, None);
 
     wire.host_send(&packet(OURS, 0x01 | DIR_IN, 0x00, PUMP_BUF as u32));
     pb.poll(&mut wire);
@@ -398,7 +353,7 @@ fn a_fill_that_reports_more_than_the_room_it_was_given_is_refused() {
     // The one thing changed: the same fill, reporting what it was actually
     // handed, completes the transfer.
     let mut wire = Wire::new(PUMP_BUF);
-    let mut pb = Picoboot::new(Bare, Overreporting { over: 0 }, None, endpoints());
+    let mut pb = Picoboot::new(Bare, Overreporting { over: 0 }, None);
 
     wire.host_send(&packet(OURS, 0x01 | DIR_IN, 0x00, PUMP_BUF as u32));
     pb.poll(&mut wire);

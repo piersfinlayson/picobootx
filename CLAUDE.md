@@ -1,7 +1,8 @@
 # picobootx — Claude Code project guide
 
 picobootx is an open source, MIT-licensed, device-side implementation of the
-PICOBOOT protocol, in C.  It is a standalone library that third parties embed.
+PICOBOOT protocol, in C and Rust.  It is a standalone library that third
+parties embed.
 [One ROM](https://onerom.org) is its most significant consumer, vendoring it by
 `git clone` into `plugins/system/usb/picobootx`, so a change here reaches
 shipped hardware.
@@ -65,15 +66,18 @@ shipped hardware.
 
 - `include/` — the public headers.  `picobootx.h` is the API, `picobootx_impl.h`
   the default RP2350 implementations and the host-test seams,
-  `picobootx_vendor.h` the transport, `picobootx_version.h` the version.
+  `picobootx_tinyusb.h` the tinyusb transport, `picobootx_version.h` the
+  version.
   `picobootx_private.h` is internal.
 - `src/picobootx.c` — the protocol: framing, the state machine, the command
   table, custom command dispatch.
 - `src/picobootx_impl.c` — the default RP2350 command implementations.  This is
   the whole of the porting problem, and everything in it that touches the chip
   goes through a seam.
-- `src/picobootx_vendor.c` — the tinyusb vendor device driver, replacing
-  tinyusb's stock one.
+- `src/picobootx_tinyusb.c` — the tinyusb transport and vendor device driver,
+  replacing tinyusb's stock one.
+- `src/picobootx_tinyusb_control.c` — `picoboot_control_xfer_cb`, which decodes
+  tinyusb's control requests into `picoboot_reset` and `picoboot_status`.
 - `examples/tinyusb/` — a complete bare-metal example in C, on tinyusb.  Its
   `tinyusb-repo` and `pico-sdkless-repo` are cloned, not committed.
   `make example` builds it.
@@ -95,9 +99,8 @@ shipped hardware.
   jumpered once and reflashed over USB from then on, including to swap one
   firmware for the other.  They are instruments rather than examples, which is
   why they are here and not in `examples/`.  Rough parity, not identical: the C
-  serves no diagnostics request, since the C library publishes no state to
-  report, and it keeps itself out of the flash window with a check on the linked
-  image rather than by holding flash back from the linker.
+  keeps itself out of the flash window with a check on the linked image rather
+  than by holding flash back from the linker.
 - `rust/` — the Rust picobootx.  `picobootx` is the library, `picobootx-rp2350`
   the default RP2350 implementations — the port of `src/picobootx_impl.c`, with
   its own copy of the host-test seam — and `picobootx-ffi` the C ABI
@@ -133,19 +136,18 @@ shipped hardware.
   `INTEGRATION.md` is the C's integration guide, `TESTING.md` what the suites
   cover and how to run them, and `RELEASE.md` the release process for both.
 
-## The two boundaries
+## The transport boundary
 
-picobootx reaches the outside world in two places, and they are not alike.
+The core reaches a connection only through a `picoboot_transport_t`, the table
+of functions in `picobootx.h`.  `picobootx.c` includes nothing from tinyusb.
 
-- **The bulk endpoints** go through the `picoboot_vendor_*` API in
-  `picobootx_vendor.h`.  `picobootx.c` uses nothing else for them, so the core
-  really is transport-agnostic here.
-- **The control endpoint** does not.  `picoboot_control_xfer_cb` takes a
-  `tusb_control_request_t`, compares against tinyusb's request enumerations, and
-  answers through `tud_control_xfer` and `tud_control_status`.  So `picobootx.c`
-  includes `tusb.h`, and the core is tinyusb-typed on this path.  The suite works
-  around it with a small stand-in in `test/shim/tusb.h`.  Anything that claims
-  the core is USB-stack agnostic has to account for this.
+- `src/picobootx_tinyusb.c` is tinyusb's transport.
+- `src/picobootx_tinyusb_control.c` takes a `tusb_control_request_t`, so it is
+  tinyusb-typed.  The core suite compiles it against the stand-in in
+  `test/shim/tusb.h`.
+- `test/src/pbt_plain.c` is a second transport, without acknowledgements or
+  halts, as I2C has.  The core suite uses it to test the lock between two
+  instances.
 
 ## The host-test seam
 
@@ -239,10 +241,10 @@ name contains a string.  A bare `make` builds without running in both places.
 `LIB=` chooses which implementation of picobootx is under test.  `LIB=c` is the
 C in `src/`.  `LIB=rust` takes both the protocol and the default RP2350
 implementations from the Rust crates, linking the archive `rust/picobootx-ffi`
-builds, and leaves only the tinyusb vendor driver in `src/picobootx_vendor.c` as
-C.  Both pass every scenario, and the harness reaches the library only through
-`test/src/pbt_lib.h`, which each implementation answers in its own
-`pbt_lib_<lib>.c`.
+builds, and leaves only the tinyusb transport, `src/picobootx_tinyusb.c` and
+`src/picobootx_tinyusb_control.c`, as C.  Both pass every scenario, and the
+harness reaches the library only through `test/src/pbt_lib.h`, which each
+implementation answers in its own `pbt_lib_<lib>.c`.
 
 Every scenario runs under both, which is what makes the two agree rather than
 merely both pass.  A defect in one that the other does not have shows up as a
@@ -255,14 +257,15 @@ than a suite — see below.
 
 **core** builds the protocol and the default implementations for the host —
 `picobootx.c` and `picobootx_impl.c` under `LIB=c`, the Rust archive under
-`LIB=rust`.  The harness supplies the wire (`test/src/pbt_wire.c`), the device
-model (`test/src/pbt_device.c`), the callbacks and a sample custom command
-implementation (`test/src/pbt_ops.c`).  Scenarios live in `test/suites/`.  There
-is no tinyusb in this build at all, which is what keeps it quick to run and free
-of a cloned dependency.
+`LIB=rust`, and `picobootx_tinyusb_control.c` under both.  The harness supplies
+the wire (`test/src/pbt_wire.c`), the device model (`test/src/pbt_device.c`),
+the callbacks and a sample custom command implementation (`test/src/pbt_ops.c`)
+and the second transport (`test/src/pbt_plain.c`).  Scenarios live in
+`test/suites/`.  There is no tinyusb in this build at all, which is what keeps
+it quick to run and free of a cloned dependency.
 
-**usb** adds the shipped `picobootx_vendor.c` and links real tinyusb, pinned to a
-commit and built with `CFG_TUSB_MCU = OPT_MCU_NONE`.  `test/usb/usbt_dcd.c` is
+**usb** adds the shipped `picobootx_tinyusb.c` and links real tinyusb, pinned to
+a commit and built with `CFG_TUSB_MCU = OPT_MCU_NONE`.  `test/usb/usbt_dcd.c` is
 the device controller tinyusb has no port for, and `test/usb/usbt_host.c` models
 the host that drives it.  Scenarios live in `test/usb/suites/` and speak in host
 actions.  This is the only build that runs the vendor driver — it is a tinyusb
@@ -315,10 +318,10 @@ Rules that keep it worth having:
 
 `make cov` measures **both languages**, from the repository root.  It runs both
 suites under `LIB=c` and again under `LIB=rust`, adds the crates' own tests, and
-then prints one table over the C's three sources and the Rust's eleven and gates
-twice.  Neither `LIB` on its own measures the library: the C only carries
-counters where it is the implementation under test, and the Rust only where it
-is.  Nor do the suites alone measure the Rust — see The crates' own tests below.
+then prints one table over every measured source and gates twice.  Neither
+`LIB` on its own measures the library: the C only has counters where it is
+the implementation under test, and the Rust only where it is.  Nor do the
+suites alone measure the Rust — see The crates' own tests below.
 
 It measures the `LOGGING=1` build, because `command_to_str` is called only from
 a log statement and is unreachable with logging off.  Branch counts are listed
@@ -328,9 +331,8 @@ so a branch gate would hold under one compiler and fail under the other.
 ### How each half is measured
 
 The C is gcov, read by lcov, exactly as before — `--coverage` on the whole
-build, narrowed afterwards to `picobootx.c`, `picobootx_impl.c` and
-`picobootx_vendor.c` so the harness exercising itself never counts towards what
-the library reached.
+build, narrowed afterwards to the sources in `src/` so the harness exercising
+itself never counts towards what the library reached.
 
 The Rust is LLVM's own instrumentation: the archive is built with
 `-C instrument-coverage` into a target directory of its own, the binaries write
@@ -460,7 +462,7 @@ the report reads was written by that run.  Without that, a `make -C test cov
 LIB=c` on its own leaves the previous run's `rust.info` in place and both the
 report and the check take it as current.
 
-The C's three files carry a floor of 100.0 in the same file.  That is the same
+The C's files have a floor of 100.0 in the same file.  That is the same
 gate said twice, deliberately: the exact one in `test/Makefile` catches a lost
 line whatever the file's size, and the floor says in writing where the C stands.
 

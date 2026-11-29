@@ -11,8 +11,8 @@
 /// `CLEAR_FEATURE(ENDPOINT_HALT)` followed by the vendor `INTERFACE RESET`.
 /// So a device serving picoboot has to be able to halt an endpoint, ask
 /// whether one is halted, and make one ready to carry data again.  It also has
-/// to be able to tell an armed packet from a delivered one, which no endpoint
-/// trait reports either.
+/// to be able to make the host-to-device endpoint NAK, and to tell an armed
+/// packet from a delivered one, which no endpoint trait reports either.
 ///
 /// embassy-usb keeps the halt control on `embassy_usb_driver::Bus`, which
 /// `UsbDevice` owns and does not lend out, and
@@ -27,6 +27,23 @@ pub trait EndpointControl {
 
     /// Halt or unhalt the endpoint at this address.
     fn set_stalled(&mut self, ep_addr: u8, stalled: bool);
+
+    /// NAK every packet on the endpoint at this address, or stop.
+    ///
+    /// Called for the host-to-device endpoint whenever the protocol changes
+    /// state, often with the value it already has.  It NAKs while the device owes the host data or is running a
+    /// command, which is when the RP2350 boot ROM takes nothing from the host.
+    /// Not reading the endpoint isn't enough: a driver that arms the next
+    /// buffer as soon as a read completes, as embassy-rp does, has the
+    /// controller accept the host's next command while the device is still
+    /// sending its reply.
+    ///
+    /// A buffer armed before the NAK has to be left armed, with the same length
+    /// and data toggle, so the endpoint continues from where it was once the NAK
+    /// is cleared.  Once setting the NAK returns, [`EndpointControl::set_stalled`],
+    /// [`EndpointControl::resync`] and [`EndpointControl::retract`] must be safe
+    /// to call on the endpoint.
+    fn set_nak(&mut self, ep_addr: u8, nak: bool);
 
     /// Make the endpoint at this address ready to carry data again.
     ///
@@ -92,6 +109,10 @@ impl EndpointControl for Rp2350EndpointControl {
 
     fn set_stalled(&mut self, ep_addr: u8, stalled: bool) {
         picobootx_rp2350::usb::set_stalled(ep_addr, stalled);
+    }
+
+    fn set_nak(&mut self, ep_addr: u8, nak: bool) {
+        picobootx_rp2350::usb::set_nak(ep_addr, nak);
     }
 
     fn resync(&mut self, ep_addr: u8, max_packet_size: u16) {

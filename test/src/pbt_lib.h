@@ -36,6 +36,10 @@
 size_t pbt_lib_state_size(void);
 size_t pbt_lib_state_align(void);
 
+// The same for the shared block, against PICOBOOT_SHARED_SIZE.
+size_t pbt_lib_shared_size(void);
+size_t pbt_lib_shared_align(void);
+
 // What the library is doing.  The state machine is internal, so an
 // implementation answers for itself rather than the harness reading a field.
 pb_state_t pbt_lib_state_of(const pb_state_block_t *state);
@@ -67,7 +71,8 @@ typedef enum {
     PBT_LAYOUT_OPS_OFF_OTP_WRITE,
     PBT_LAYOUT_CUSTOM_OPS_SIZE,
     PBT_LAYOUT_CUSTOM_OPS_OFF_FILL,
-    PBT_LAYOUT_CTRL_REQUEST_SIZE,
+    PBT_LAYOUT_TRANSPORT_SIZE,
+    PBT_LAYOUT_TRANSPORT_OFF_SET_STALLED,
     PBT_LAYOUT_COUNT
 } pbt_layout_t;
 

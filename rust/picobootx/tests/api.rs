@@ -253,6 +253,7 @@ fn a_state_survives_the_trip_through_its_discriminant() {
         State::AwaitZlp,
         State::AwaitAck,
         State::Stalled,
+        State::Erase,
     ];
     for state in every {
         assert_eq!(
@@ -267,7 +268,7 @@ fn a_state_survives_the_trip_through_its_discriminant() {
 fn a_byte_that_names_no_state_is_refused_and_handed_back() {
     // One past the last state, so this fails the moment a state is added
     // without being named above.
-    let past_the_end = State::Stalled as u8 + 1;
+    let past_the_end = State::Erase as u8 + 1;
     assert_eq!(State::try_from(past_the_end), Err(past_the_end));
     assert_eq!(State::try_from(0xff), Err(0xff));
 }

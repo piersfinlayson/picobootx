@@ -229,7 +229,7 @@ static void scenario_short_packet_is_discarded(void) {
     PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_IDLE);
     PBT_CHECK(!pbt_ep_stalled(PBT_EP_OUT));
     PBT_CHECK_EQ(pbt_count("rx_clear"), 1);
-    PBT_CHECK_EQ(picoboot_vendor_available(), 0u);
+    PBT_CHECK_EQ(picoboot_tinyusb->rx_available(&picoboot_tinyusb), 0u);
 
     // And the connection is still usable, so the discard cleared the way for
     // the next command rather than leaving stale bytes in front of it.
@@ -248,7 +248,7 @@ static void scenario_single_byte_in_idle_is_consumed(void) {
 
     // A lone byte is the acknowledgement form the protocol also accepts, and in
     // idle it is swallowed rather than treated as the start of a command.
-    PBT_CHECK_EQ(picoboot_vendor_available(), 0u);
+    PBT_CHECK_EQ(picoboot_tinyusb->rx_available(&picoboot_tinyusb), 0u);
     PBT_CHECK_EQ(pbt_cur_state(), PB_STATE_IDLE);
     PBT_CHECK_EQ(pbt_count("rx_clear"), 0);
 

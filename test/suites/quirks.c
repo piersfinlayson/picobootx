@@ -308,7 +308,7 @@ static void scenario_the_library_built_the_wire_it_was_given(void) {
     PBT_CHECK_EQ(got[PBT_LAYOUT_CMD_OFF_ARGS], offsetof(picoboot_cmd_t, args));
     PBT_CHECK_EQ(got[PBT_LAYOUT_STATUS_PACKET_SIZE], sizeof(picoboot_status_t));
 
-    // The two callback tables and the setup packet.  A member inserted into
+    // The three callback tables.  A member inserted into
     // the middle of one of these still compiles on both sides and reads a
     // different function pointer at run time, which is the quietest way this
     // could go wrong.
@@ -317,7 +317,9 @@ static void scenario_the_library_built_the_wire_it_was_given(void) {
     PBT_CHECK_EQ(got[PBT_LAYOUT_CUSTOM_OPS_SIZE], sizeof(picoboot_custom_ops_t));
     PBT_CHECK_EQ(got[PBT_LAYOUT_CUSTOM_OPS_OFF_FILL],
                  offsetof(picoboot_custom_ops_t, fill));
-    PBT_CHECK_EQ(got[PBT_LAYOUT_CTRL_REQUEST_SIZE], sizeof(tusb_control_request_t));
+    PBT_CHECK_EQ(got[PBT_LAYOUT_TRANSPORT_SIZE], sizeof(picoboot_transport_t));
+    PBT_CHECK_EQ(got[PBT_LAYOUT_TRANSPORT_OFF_SET_STALLED],
+                 offsetof(picoboot_transport_t, set_stalled));
 }
 
 static void scenario_the_library_names_its_own_states(void) {
@@ -337,6 +339,7 @@ static void scenario_the_library_names_its_own_states(void) {
         { PB_STATE_AWAIT_ZLP, "AWAIT_ZLP" },
         { PB_STATE_AWAIT_ACK, "AWAIT_ACK" },
         { PB_STATE_STALLED,   "STALLED" },
+        { PB_STATE_ERASE,     "ERASE" },
     };
 
     for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
@@ -354,7 +357,7 @@ static void scenario_the_library_names_its_own_states(void) {
 
     // A number that is not a state has no name, so the harness prints that it
     // is not one rather than whatever sits past the end of the table.
-    PBT_CHECK(pbt_lib_state_name((pb_state_t)(PB_STATE_STALLED + 1)) == NULL);
+    PBT_CHECK(pbt_lib_state_name((pb_state_t)(PB_STATE_ERASE + 1)) == NULL);
     PBT_CHECK(pbt_lib_state_name((pb_state_t)0xFFu) == NULL);
 }
 

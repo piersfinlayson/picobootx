@@ -38,3 +38,6 @@ path = "src/bin/diag.rs"
 picobootx = { path = "../../../rust/picobootx" }
 nusb = { version = "0.2", features = ["tokio"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+# The Stream trait nusb's hot-plug watch implements.  nusb depends on it
+# already, so it adds nothing to the build.
+futures-core = "0.3"

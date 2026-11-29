@@ -1,16 +1,41 @@
-# Changelog — the C library
+# Changelog
 
-This is the C library in [src](src) and [include](include).  The Rust crates in
-[rust](rust) carry their own versions and their own changelog, in
-[rust/CHANGELOG.md](rust/CHANGELOG.md).
+The C library in [src](src) and [include](include).  The Rust crates have their
+own changelog, [rust/CHANGELOG.md](rust/CHANGELOG.md).
 
-picobootx follows [semantic versioning](https://semver.org).  Releases before
-1.0.0 may change the API in a minor version.
+picobootx follows [semantic versioning](https://semver.org).  Before 1.0.0 a
+minor version may break the API.
 
-`PICOBOOTX_VERSION_MAJOR`, `PICOBOOTX_VERSION_MINOR` and
-`PICOBOOTX_VERSION_PATCH` in [picobootx_version.h](include/picobootx_version.h)
-carry the same version, so an integrator can compile against more than one
-release.
+## 0.8.0 - Unreleased
+
+picobootx can serve PICOBOOT over more than one connection at once, for example
+USB and I2C, and no longer depends on tinyusb.
+
+To upgrade:
+- Include `picobootx_tinyusb.h` as well as `picobootx.h`.
+- Pass `&picoboot_tinyusb` and a shared block to `picoboot_init` in place of the
+  flash write buffer, root hub port and endpoint addresses.
+- To write flash, set up the shared block with `picoboot_shared_init`, passing
+  it the flash write buffer.  Otherwise pass NULL for the shared block.
+- Call `picoboot_init` before `tusb_init`.
+- Add `app_picoboot_reset_cb`, calling `picoboot_reset`.
+- Build `src/picobootx_tinyusb.c` and `src/picobootx_tinyusb_control.c` in
+  place of `src/picobootx_vendor.c`.  `picobootx.mk` lists them.
+- Remove calls to `picoboot_vendor_*`.  They aren't public any more.
+
+Also:
+- Added `picoboot_transport_t`, to serve PICOBOOT over a connection other than
+  USB.
+- Instances passed the same shared block run one command at a time.  A second
+  command fails with `PB_STATUS_INVALID_STATE` until the first finishes.
+- Added `picoboot_abort`, to end a command when the host has stopped part way
+  through.
+- `flash_erase` is called once per 64KB block or 4KB sector, so the connection
+  is served during a long erase.
+- A host that recovers from an error with `INTERFACE_RESET` alone no longer
+  loses its next packet.
+- `INTERFACE_RESET` clears the token and command ID in the status, as the
+  RP2350 boot ROM does.
 
 ## 0.7.0 - 2026-10-27
 

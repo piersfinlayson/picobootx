@@ -19,7 +19,7 @@ first — and can extend the protocol with commands of its own.
 Three pieces: what your device does, how bytes reach the wire, and a loop.
 
 ```rust,no_run
-use picobootx::{Endpoints, Ops, Picoboot, Result, Status};
+use picobootx::{Ops, Picoboot, Result, Shared, Status};
 
 struct MyDevice;
 # fn in_range(_addr: u32, _size: u32) -> bool { true }
@@ -48,12 +48,8 @@ Then implement [`Transport`] over your USB stack's two bulk endpoints, and turn
 the handle:
 
 ```rust,ignore
-let mut pb = Picoboot::new(
-    MyDevice,
-    picobootx::NoCustom,
-    Some(&mut flash_page),           // a 256-byte page buffer, for flash writes
-    Endpoints { out: 0x03, r#in: 0x83 },
-);
+let shared = Shared::new(Some(&mut flash_page)); // a 256-byte page, for flash writes
+let mut pb = Picoboot::new(MyDevice, picobootx::NoCustom, Some(&shared));
 
 loop {
     usb.poll();
@@ -65,8 +61,22 @@ Tell it what the USB stack saw:
 
 - [`Picoboot::on_rx`] when bytes arrive on the OUT endpoint
 - [`Picoboot::on_tx`] when a transmission finishes
-- [`Picoboot::on_control`] for a control request, whose answer you pass back to
-  your stack
+- [`Picoboot::reset`] for [`REQUEST_INTERFACE_RESET`], and for a bus reset or
+  a detach
+- [`Picoboot::status`] for [`REQUEST_GET_CMD_STATUS`], whose 16 bytes you pass
+  back to your stack
+
+And [`Picoboot::abort`] when you judge the host has stopped part way through a
+command, for example after a period with no transfer in either direction.
+
+## More than one transport
+
+One device can serve PICOBOOT over several transports, each with its own
+`Picoboot`.  Pass them the same [`Shared`] and one command runs at a time
+across them: a command arriving while another instance has one in progress
+fails with [`Status::InvalidState`].  A transport that doesn't acknowledge or
+doesn't halt, as an I2C one doesn't, returns false from [`Transport::acks`]
+or [`Transport::halts`].
 
 ## Commands of your own
 

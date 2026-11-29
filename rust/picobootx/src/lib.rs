@@ -12,12 +12,9 @@ mod status;
 mod transport;
 pub mod wire;
 
-pub use control::{
-    Control, REQUEST_GET_CMD_STATUS, REQUEST_INTERFACE_RESET, Recipient, Request, RequestType,
-    Stage,
-};
+pub use control::{REQUEST_GET_CMD_STATUS, REQUEST_INTERFACE_RESET};
 pub use ops::{Custom, Ecc, Exclusive, Filled, Info, NoCustom, Ops, Reboot, Target};
-pub use state::{Endpoints, Picoboot, State};
+pub use state::{Endpoints, Picoboot, Shared, State};
 pub use status::{Result, Status};
-pub use transport::{Direction, Transport};
+pub use transport::{Phase, Transport};
 pub use wire::Command;

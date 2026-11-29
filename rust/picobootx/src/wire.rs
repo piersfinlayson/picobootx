@@ -119,16 +119,21 @@ impl StatusBlock {
         Self([0; STATUS_LEN])
     }
 
-    pub(crate) fn set(&mut self, token: u32, code: super::Status, cmd_id: u8, in_progress: bool) {
-        self.0 = [0; STATUS_LEN];
+    /// Name the command the status is about.
+    pub(crate) fn begin(&mut self, token: u32, cmd_id: u8) {
         self.0[0..4].copy_from_slice(&token.to_le_bytes());
-        self.0[4..8].copy_from_slice(&(code as u32).to_le_bytes());
         self.0[8] = cmd_id;
-        self.0[9] = u8::from(in_progress);
     }
 
-    pub(crate) fn set_in_progress(&mut self, in_progress: bool) {
+    /// Set the outcome, keeping the command the status identifies.
+    pub(crate) fn set(&mut self, code: super::Status, in_progress: bool) {
+        self.0[4..8].copy_from_slice(&(code as u32).to_le_bytes());
         self.0[9] = u8::from(in_progress);
+        self.0[10..].fill(0);
+    }
+
+    pub(crate) fn cmd_id(&self) -> u8 {
+        self.0[8]
     }
 
     pub(crate) fn code(&self) -> u32 {
